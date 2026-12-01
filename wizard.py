@@ -20,19 +20,24 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
+RCLONE_LOCAL = BASE / "bin" / "rclone"
+RCONF = BASE / "rclone.conf"
 CONFIG_PATH = BASE / "config.json"
 STATE_PATH = BASE / "wizard_state.json"
+BATCH_PLANS_DIR = BASE / ".batch_plans"
 UPLOADER_LAUNCHER = BASE / "Start Upload.command"
 
 DEFAULT_BATCH_GB = 9.0
@@ -47,6 +52,9 @@ SKIP_NAMES = {
     "Start Upload.command",
     "New Upload.command",
 }
+JUNK_EXTS = {".thm", ".lrv", ".xmp"}
+JUNK_NAMES = {"thumbs.db", "desktop.ini"}
+JUNK_DIRS = {".spotlight-v100", ".fseventsd"}
 
 
 # --------------------------------------------------------------------- utils
@@ -91,7 +99,7 @@ def remote_path_only(raw: str, remote: str) -> str:
 
 
 # ---------------------------------------------------------------- discovery
-def scan_files(root: Path) -> list[dict]:
+def scan_files(root: Path, skip_junk: bool = False) -> list[dict]:
     """Every real file under root, with its relative path, size and top group.
 
     Skips macOS/ExFAT sidecars and the helper files the wizard itself writes.
@@ -108,6 +116,13 @@ def scan_files(root: Path) -> list[dict]:
             size = path.stat().st_size
         except OSError:
             continue
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if skip_junk:
+            if name.lower() in JUNK_NAMES or path.suffix.lower() in JUNK_EXTS:
+                continue
+            if any(part.lower() in JUNK_DIRS for part in rel.parts[:-1]):
+                continue
         group = rel.parts[0] if len(rel.parts) > 1 else ""
         files.append(
             {
@@ -331,15 +346,103 @@ def load_json(path: Path, default):
         return default
 
 
-def update_config(config_path: Path, source_root: str, remote_path: str,
-                  keep_structure: bool | None = None) -> dict:
+def write_no_move_plan(
+    root: Path,
+    batches: list[dict],
+    keep_structure: bool = True,
+    plan_dir: Path | None = None,
+) -> Path:
+    """Write rclone --files-from batch lists outside the source folder (zero SSD writes)."""
+    slug = hashlib.sha1(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    out_dir = (plan_dir or BATCH_PLANS_DIR) / slug
+    if out_dir.exists():
+        shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plan_batches = []
+    for idx, b in enumerate(batches, 1):
+        list_path = out_dir / f"batch_{idx:02d}.txt"
+        rel_paths = [c["rel"].as_posix() for c in b["files"]]
+        list_path.write_text("\n".join(rel_paths) + "\n", encoding="utf-8")
+        plan_batches.append(
+            {
+                "name": b["name"],
+                "list_file": str(list_path),
+                "files": {c["rel"].as_posix(): c["size"] for c in b["files"]},
+            }
+        )
+    plan_path = out_dir / "plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "generated": now_iso(),
+                "source_root": str(root.resolve()),
+                "keep_structure": bool(keep_structure),
+                "batches": plan_batches,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return plan_path
+
+
+def preflight_drive(remote: str, needed_bytes: int = 0) -> tuple[bool, str]:
+    """Check Drive connectivity, OAuth validity, and free quota via rclone about."""
+    rclone = str(RCLONE_LOCAL) if RCLONE_LOCAL.exists() else shutil.which("rclone")
+    if not rclone or not RCONF.exists():
+        return False, "rclone or rclone.conf missing — run Re-auth.command"
+    cmd = [rclone, "about", f"{remote}:", "--config", str(RCONF), "--json"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False, "Google Drive pre-flight timed out — check your internet connection"
+    except OSError as exc:
+        return False, f"could not run rclone: {exc}"
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip()
+        low = err.lower()
+        if any(p in low for p in ("invalid_grant", "token expired", "couldn't fetch token", "401")):
+            return False, "Google Drive login expired — run Re-auth.command"
+        last = err.splitlines()[-1] if err else f"rclone exit {res.returncode}"
+        return False, f"Drive unreachable: {last}"
+    try:
+        info = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError:
+        return True, "Drive reachable"
+    free = info.get("free")
+    if isinstance(free, (int, float)) and needed_bytes > 0 and free < needed_bytes:
+        return (
+            False,
+            f"Not enough Google Drive space: {human_bytes(free)} free, need {human_bytes(needed_bytes)}",
+        )
+    if isinstance(free, (int, float)):
+        return True, f"Drive OK · {human_bytes(free)} free"
+    return True, "Drive OK"
+
+
+def update_config(
+    config_path: Path,
+    source_root: str,
+    remote_path: str,
+    keep_structure: bool | None = None,
+    remote: str | None = None,
+    batch_plan: str | None = None,
+    skip_junk: bool | None = None,
+) -> dict:
     cfg = load_json(config_path, {}) or {}
     cfg["source_root"] = str(source_root)
+    if remote:
+        cfg["remote"] = str(remote)
     if ":" in remote_path:
         remote_path = remote_path.split(":", 1)[1]
     cfg["remote_path"] = remote_path.lstrip("/")
     if keep_structure is not None:
         cfg["keep_structure"] = bool(keep_structure)
+    if batch_plan is not None:
+        cfg["batch_plan"] = str(batch_plan)
+    if skip_junk is not None:
+        cfg["skip_junk"] = bool(skip_junk)
     tmp = config_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, config_path)
@@ -409,11 +512,15 @@ def print_plan(batches: list[dict], clips: list[dict]) -> None:
 def run(args) -> int:
     state = load_state()
     cfg = load_json(CONFIG_PATH, {}) or {}
-    remote = cfg.get("remote", "gdrive")
+    remote = getattr(args, "remote", None) or cfg.get("remote", "gdrive")
+    if getattr(args, "remote_path", None) and ":" in args.remote_path:
+        spec_remote = args.remote_path.split(":", 1)[0].strip()
+        if spec_remote:
+            remote = spec_remote
 
     say()
-    say(_c("🎃  New upload — Mantai Halloween footage uploader", "1;36"))
-    say("    Batch footage → verify on Drive. Nothing is compressed or deleted.")
+    say(_c("Footage Uploader — New upload", "1;36"))
+    say("    Batch & verify on Google Drive. Nothing is compressed or deleted.")
     last = state.get("last") or {}
     if last:
         say(
@@ -438,6 +545,8 @@ def run(args) -> int:
     if not root.is_dir():
         return fail(f"source folder not found: {root}")
     keep_structure = bool(getattr(args, "keep_structure", False))
+    skip_junk = bool(getattr(args, "skip_junk", False))
+    no_move = bool(getattr(args, "no_move", False))
 
     existing = has_existing_batches(root)
     if existing:
@@ -461,7 +570,7 @@ def run(args) -> int:
                 ex_batches = []
                 ex_clips = []
                 for folder in existing:
-                    fclips = scan_files(folder)
+                    fclips = scan_files(folder, skip_junk=skip_junk)
                     ex_clips.extend(fclips)
                     ex_batches.append({
                         "name": folder.name,
@@ -479,12 +588,22 @@ def run(args) -> int:
             say()
             say(_c("Dry run — would reuse the existing layout and relaunch the uploader.", "33"))
             return 0
+        if getattr(args, "preflight", False):
+            ok, msg = preflight_drive(remote, needed_bytes=n_bytes)
+            if not ok:
+                return fail(msg)
+            say(_c(f"✓ {msg}", "32"))
         return finish(root, remote, state, cfg, args, clips=n_clips, total=n_bytes,
-                      reused=True, keep_structure=keep_structure)
+                      reused=True, keep_structure=keep_structure, batch_plan="", skip_junk=skip_junk)
 
-    clips = scan_files(root)
+    clips = scan_files(root, skip_junk=skip_junk)
     if not clips:
         return fail(f"no files found under {root}")
+    has_subfolders = any(len(c["rel"].parts) > 1 for c in clips)
+    if no_move and not keep_structure and has_subfolders:
+        # rclone --files-from preserves relative paths; fall back to Batch folders for flat nested uploads
+        no_move = False
+        say(_c("Note: flat upload with subfolders uses Batch folders (turn on Keep structure for zero-move).", "33"))
     dups = find_duplicate_names(clips)
     if dups and not keep_structure:
         say(_c("✗ duplicate filenames would collide in the flat Drive folder:", "31"))
@@ -539,8 +658,29 @@ def run(args) -> int:
         say(_c("Dry run — nothing was created, moved or changed.", "33"))
         return 0
 
+    total_bytes = sum(c["size"] for c in clips)
+    if getattr(args, "preflight", False):
+        ok, msg = preflight_drive(remote, needed_bytes=total_bytes)
+        if not ok:
+            return fail(msg)
+        say(_c(f"✓ {msg}", "32"))
+
     say()
     say(f"Destination: {dest_spec}")
+    if no_move:
+        say("Zero-move mode: files stay untouched in place (rclone --files-from).")
+        if not args.yes and not confirm("Start uploading directly from this folder?"):
+            say("Cancelled — nothing changed.")
+            return 0
+        plan_path = write_no_move_plan(root, batches, keep_structure=keep_structure)
+        say(f"  wrote batch plan: {plan_path.name} ({len(batches)} batch list(s))")
+        return finish(
+            root, remote, state, cfg, args,
+            clips=len(clips), total=total_bytes,
+            reused=False, dest_only=dest_only, dest_spec=dest_spec,
+            keep_structure=keep_structure, batch_plan=str(plan_path), skip_junk=skip_junk,
+        )
+
     say(f"Files will be MOVED into the Batch folders (same disk, instant; no extra space).")
     if not args.yes and not confirm("Create these batches and start the upload?"):
         say("Cancelled — nothing changed.")
@@ -565,14 +705,15 @@ def run(args) -> int:
 
     return finish(
         root, remote, state, cfg, args,
-        clips=len(clips), total=sum(c["size"] for c in clips),
+        clips=len(clips), total=total_bytes,
         reused=False, dest_only=dest_only, dest_spec=dest_spec,
-        keep_structure=keep_structure,
+        keep_structure=keep_structure, batch_plan="", skip_junk=skip_junk,
     )
 
 
 def finish(root, remote, state, cfg, args, *, clips, total, reused,
-           dest_only=None, dest_spec=None, keep_structure=False) -> int:
+           dest_only=None, dest_spec=None, keep_structure=False,
+           batch_plan: str = "", skip_junk: bool = False) -> int:
     if dest_only is None:
         default_dest = state.get("last", {}).get("remote_path") or cfg.get("remote_path", "")
         if args.remote_path:
@@ -586,7 +727,11 @@ def finish(root, remote, state, cfg, args, *, clips, total, reused,
         dest_spec = normalize_drive_path(dest_raw, remote)
         dest_only = remote_path_only(dest_raw, remote)
 
-    update_config(CONFIG_PATH, root, dest_only, keep_structure=keep_structure)
+    update_config(
+        CONFIG_PATH, root, dest_only,
+        keep_structure=keep_structure, remote=remote,
+        batch_plan=batch_plan, skip_junk=skip_junk,
+    )
     entry = {
         "when": now_iso(),
         "source": str(root),
@@ -667,6 +812,10 @@ def main(argv=None) -> int:
     parser.add_argument("--no-launch", action="store_true", help="do not start the uploader")
     parser.add_argument("--yes", action="store_true", help="assume yes for confirmations")
     parser.add_argument("--keep-structure", action="store_true", help="keep the source folder tree on Drive")
+    parser.add_argument("--no-move", action="store_true", help="upload directly via --files-from without moving local files")
+    parser.add_argument("--skip-junk", action="store_true", help="skip camera/OS junk (.THM, .LRV, .xmp, Thumbs.db)")
+    parser.add_argument("--remote", default=None, help="rclone remote name (default from config.json)")
+    parser.add_argument("--preflight", action="store_true", help="check Drive auth and free quota before preparing")
     args = parser.parse_args(argv)
     try:
         return run(args)

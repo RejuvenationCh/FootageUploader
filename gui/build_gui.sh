@@ -10,6 +10,8 @@ ICON="$HOME/Desktop/New Upload.app/Contents/Resources/AppIcon.icns"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
+REPO_ROOT="$(cd "$HERE/.." && pwd)"
+/usr/bin/plutil -replace FootageUploaderBase -string "$REPO_ROOT" "$APP/Contents/Info.plist"
 if [ -f "$ICON" ]; then
   cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 fi

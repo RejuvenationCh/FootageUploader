@@ -8,6 +8,7 @@ __pycache__/
 *.pyo
 
 # Runtime state, local paths & logs
+.batch_plans/
 config.json
 state.json
 gui_state.json

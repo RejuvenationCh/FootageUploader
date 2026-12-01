@@ -1,18 +1,13 @@
 {
   "gui/FootageUploader.swift": {
-    "mtime": 1796103145.558625,
-    "ast_hash": "9c589d925d2a67a88dbd5b188ccef369",
-    "semantic_hash": "9c589d925d2a67a88dbd5b188ccef369"
-  },
-  "gui/FootageUploader.v2.swift": {
-    "mtime": 1794039935.7959743,
-    "ast_hash": "21f459fd807917b90085c0ad2cf80aad",
-    "semantic_hash": "21f459fd807917b90085c0ad2cf80aad"
+    "mtime": 1796104166.8133051,
+    "ast_hash": "1825d81aeaa7d88d095341989057ecf0",
+    "semantic_hash": "1825d81aeaa7d88d095341989057ecf0"
   },
   "gui/build_gui.sh": {
-    "mtime": 1793672615.3465607,
-    "ast_hash": "9da92f4444fef2a789ace5b3089c53fd",
-    "semantic_hash": "9da92f4444fef2a789ace5b3089c53fd"
+    "mtime": 1796104042.4322023,
+    "ast_hash": "3693d0c7a89284de2ff97f22fa7d7741",
+    "semantic_hash": "3693d0c7a89284de2ff97f22fa7d7741"
   },
   "restore.py": {
     "mtime": 1793803283.218637,
@@ -25,24 +20,24 @@
     "semantic_hash": "fd2fd3f7f8be961ea74f0c522cd2151e"
   },
   "test_uploader.py": {
-    "mtime": 1796103010.4557796,
-    "ast_hash": "5d01e9da92ffda2ace8abacf051d9226",
-    "semantic_hash": "5d01e9da92ffda2ace8abacf051d9226"
+    "mtime": 1796104245.6482108,
+    "ast_hash": "ceff5dc75abfbd187b02b4f41ccdb1a7",
+    "semantic_hash": "ceff5dc75abfbd187b02b4f41ccdb1a7"
   },
   "test_wizard.py": {
-    "mtime": 1796102998.6454716,
-    "ast_hash": "93243f624d6afbe9b017aa0307c978a7",
-    "semantic_hash": "93243f624d6afbe9b017aa0307c978a7"
+    "mtime": 1796104203.7152786,
+    "ast_hash": "5b1da260a0590a0148136c8cf4108f3a",
+    "semantic_hash": "5b1da260a0590a0148136c8cf4108f3a"
   },
   "uploader.py": {
-    "mtime": 1796103060.1022182,
-    "ast_hash": "b63c388ee40d626ee9447f537aa12043",
-    "semantic_hash": "b63c388ee40d626ee9447f537aa12043"
+    "mtime": 1796104023.0286443,
+    "ast_hash": "a27e7f422457d76c7f428d5e594b6d11",
+    "semantic_hash": "a27e7f422457d76c7f428d5e594b6d11"
   },
   "wizard.py": {
-    "mtime": 1796103087.1787894,
-    "ast_hash": "9ebe529ba636c1e1e136b2cc58c13f02",
-    "semantic_hash": "9ebe529ba636c1e1e136b2cc58c13f02"
+    "mtime": 1796103914.0654838,
+    "ast_hash": "789fd0c8c7804691bd8321c27634b989",
+    "semantic_hash": "789fd0c8c7804691bd8321c27634b989"
   },
   "OWN_CLIENT_ID.md": {
     "mtime": 1794039935.7840235,

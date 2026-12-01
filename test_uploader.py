@@ -605,5 +605,123 @@ class TestSilentFailureFixes(UploaderTestBase):
         self.assertEqual(cmd[cmd.index("--drive-pacer-burst") + 1], "200")
 
 
+class TestV2Features(UploaderTestBase):
+    def test_discover_from_no_move_plan_and_files_from_cmd(self):
+        (self.src / "day1").mkdir()
+        (self.src / "day1" / "a.jpg").write_bytes(b"x" * 123)
+        plan_dir = self.root / "_plans"
+        plan_dir.mkdir()
+        lst = plan_dir / "batch_01.txt"
+        lst.write_text("day1/a.jpg\n", encoding="utf-8")
+        plan_json = plan_dir / "plan.json"
+        plan_json.write_text(json.dumps({
+            "version": 1,
+            "source_root": str(self.src.resolve()),
+            "keep_structure": True,
+            "batches": [{"name": "Batch 01", "list_file": str(lst), "files": {"day1/a.jpg": 123}}],
+        }), encoding="utf-8")
+        self.cfg["batch_plan"] = str(plan_json)
+        self.cfg["keep_structure"] = True
+        app = self.app()
+        app.discover()
+        self.assertEqual(len(app.batches), 1)
+        self.assertTrue(app.batches[0]["local_ok"])
+        cmd = app.upload_cmd(app.batches[0])
+        self.assertIn("--files-from", cmd)
+        self.assertEqual(cmd[cmd.index("--files-from") + 1], str(lst))
+
+    def test_smart_no_traverse_for_small_batch_on_large_remote(self):
+        self.make_batch("Batch 01 - 1.0GB", [100, 200])
+        app = self.app()
+        app.discover()
+        app.remote_count = 500
+        cmd = app.upload_cmd(app.batches[0])
+        self.assertIn("--no-traverse", cmd)
+        self.assertNotIn("--fast-list", cmd)
+
+    def test_retry_files_uses_retry_list_file(self):
+        self.make_batch("Batch 01 - 1.0GB", [100, 200])
+        app = self.app()
+        app.discover()
+        b = app.batches[0]
+        b["retry_list_file"] = "/tmp/only-missing.txt"
+        cmd = app.upload_cmd(b)
+        self.assertIn("--files-from", cmd)
+        self.assertEqual(cmd[cmd.index("--files-from") + 1], "/tmp/only-missing.txt")
+
+    def test_skip_junk_excludes_camera_sidecars(self):
+        bdir = self.make_batch("Batch 01 - 1.0GB", [100])
+        (bdir / "C0001.THM").write_bytes(b"junk")
+        (bdir / "Thumbs.db").write_bytes(b"junk")
+        self.cfg["skip_junk"] = True
+        app = self.app()
+        app.discover()
+        self.assertEqual(list(app.batches[0]["files"].keys()), ["C0001.MP4"])
+        cmd = app.upload_cmd(app.batches[0])
+        self.assertIn("*.THM", cmd)
+
+    def test_list_remotes_parses_rclone_conf(self):
+        conf = self.root / "rclone.conf"
+        conf.write_text("[gdrive]\ntype = drive\n\n[campus]\ntype = drive\n", encoding="utf-8")
+        self.assertEqual(uploader.list_remotes(conf), ["gdrive", "campus"])
+
+    def test_preflight_drive_checks_quota_and_auth(self):
+        from unittest.mock import patch
+        import subprocess
+
+        conf = self.root / "rclone.conf"
+        conf.write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
+        ok_res = subprocess.CompletedProcess(["rclone"], 0, stdout='{"free": 5000}', stderr="")
+        with patch("subprocess.run", return_value=ok_res):
+            ok, msg, free = uploader.preflight_drive("rclone", conf, "gdrive", needed_bytes=1000)
+            self.assertTrue(ok)
+            self.assertEqual(free, 5000)
+            ok2, msg2, _ = uploader.preflight_drive("rclone", conf, "gdrive", needed_bytes=9000)
+            self.assertFalse(ok2)
+            self.assertIn("Not enough Google Drive space", msg2)
+
+        auth_res = subprocess.CompletedProcess(["rclone"], 1, stdout="", stderr="oauth2: invalid_grant")
+        with patch("subprocess.run", return_value=auth_res):
+            ok3, msg3, _ = uploader.preflight_drive("rclone", conf, "gdrive", needed_bytes=0)
+            self.assertFalse(ok3)
+            self.assertIn("Re-auth.command", msg3)
+
+    def test_dedupe_cmd_dry_run_vs_apply(self):
+        app = self.app()
+        dry = app.dedupe_cmd(apply=False)
+        live = app.dedupe_cmd(apply=True)
+        self.assertIn("--dry-run", dry)
+        self.assertNotIn("--dry-run", live)
+        self.assertIn("newest", live)
+
+    def test_watch_stability_filter_waits_for_stable_size(self):
+        app = self.app()
+        prev = {"a.jpg": 100, "growing.mp4": 500}
+        curr = {"a.jpg": 100, "growing.mp4": 900, "brandnew.jpg": 200}
+        uploaded = {"done.jpg": 50}
+        ready = app._stable_new_files(curr, prev, uploaded)
+        self.assertEqual(ready, {"a.jpg": 100})
+
+    def test_status_snapshot_includes_dest_url_and_file_counts(self):
+        self.make_batch("Batch 01 - 1.0GB", [100, 200])
+        app = self.app()
+        app.discover()
+        app.dest_url = "https://drive.google.com/drive/folders/abc123"
+        app.batches[0]["done_files"] = {"C0001.MP4"}
+        snap = app.status_snapshot()
+        self.assertEqual(snap["dest_url"], "https://drive.google.com/drive/folders/abc123")
+        self.assertEqual(snap["overall"]["done_files"], 1)
+        self.assertEqual(snap["overall"]["files"], 2)
+        self.assertIn("files_per_sec", snap["overall"])
+
+    def test_prepare_web_jpeg_copy_passes_through_non_jpeg(self):
+        src = self.root / "clip.mp4"
+        src.write_bytes(b"video-bytes")
+        dst = self.root / "staged" / "clip.mp4"
+        out = uploader.prepare_web_jpeg_copy(src, dst)
+        self.assertEqual(out, dst)
+        self.assertEqual(dst.read_bytes(), b"video-bytes")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

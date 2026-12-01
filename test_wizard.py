@@ -302,6 +302,31 @@ class TestSilentFailureFixes(WizardTestBase):
         ])
         self.assertNotEqual(rc, 0)
 
+    def test_scan_files_skips_camera_and_os_junk_when_enabled(self):
+        self.clip("day1/photo.jpg", 100)
+        self.clip("day1/clip.THM", 10)
+        self.clip("day1/proxy.LRV", 20)
+        self.clip("day1/edit.xmp", 5)
+        self.clip("day1/Thumbs.db", 5)
+        kept = wizard.scan_files(self.root, skip_junk=True)
+        self.assertEqual([c["name"] for c in kept], ["photo.jpg"])
+
+    def test_write_no_move_plan_leaves_source_untouched(self):
+        self.clip("day1/a.jpg", 100)
+        self.clip("day1/b.jpg", 200)
+        clips = wizard.scan_files(self.root)
+        batches = wizard.plan_batches(clips, 9_000_000_000, 150_000_000, 10_000_000_000)
+        plan_dir = self.root / "_plans"
+        plan_path = wizard.write_no_move_plan(self.root, batches, keep_structure=True, plan_dir=plan_dir)
+        self.assertTrue(plan_path.is_file())
+        data = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["batches"]), 1)
+        list_file = Path(data["batches"][0]["list_file"])
+        self.assertEqual(list_file.read_text(encoding="utf-8").splitlines(), ["day1/a.jpg", "day1/b.jpg"])
+        # Source files stayed untouched
+        self.assertTrue((self.root / "day1" / "a.jpg").is_file())
+        self.assertEqual(wizard.has_existing_batches(self.root), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

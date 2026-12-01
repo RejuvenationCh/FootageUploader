@@ -9,8 +9,59 @@ import Darwin
 // Paths and helpers
 // ---------------------------------------------------------------------------
 
-private let base = URL(fileURLWithPath:
-    "/Users/rejuvenation/Data C (General)/Projects/Personal/FootageUploader")
+private let base: URL = {
+    if let env = ProcessInfo.processInfo.environment["FOOTAGE_UPLOADER_BASE"], !env.isEmpty {
+        return URL(fileURLWithPath: env)
+    }
+    if let info = Bundle.main.object(forInfoDictionaryKey: "FootageUploaderBase") as? String, !info.isEmpty {
+        return URL(fileURLWithPath: info)
+    }
+    return URL(fileURLWithPath:
+        "/Users/rejuvenation/Data C (General)/Projects/Personal/FootageUploader")
+}()
+
+private func loadRemotes() -> [String] {
+    guard let text = try? String(contentsOfFile: rcloneConfigPath, encoding: .utf8) else {
+        return ["gdrive"]
+    }
+    var out: [String] = []
+    for raw in text.components(separatedBy: .newlines) {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("[") && line.hasSuffix("]") && line.count > 2 {
+            out.append(String(line.dropFirst().dropLast()))
+        }
+    }
+    return out.isEmpty ? ["gdrive"] : out
+}
+
+private func openRcloneInTerminal(_ args: String) {
+    let cmd = "cd '\(base.path)' && ./bin/rclone \(args) --config ./rclone.conf"
+    let esc = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let script = "tell application \"Terminal\" to do script \"\(esc)\"\ntell application \"Terminal\" to activate"
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", script]
+    try? p.run()
+}
+
+final class DroppedFolders: ObservableObject {
+    @Published var pending: [String] = []
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let dropped = DroppedFolders()
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let folders = urls.filter { url in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+        }.map(\.path)
+        guard !folders.isEmpty else { return }
+        DispatchQueue.main.async {
+            self.dropped.pending.append(contentsOf: folders)
+        }
+    }
+}
 private let guiStateURL = base.appendingPathComponent("gui_state.json")
 private let configURL = base.appendingPathComponent("config.json")
 private let wizardStateURL = base.appendingPathComponent("wizard_state.json")
@@ -63,6 +114,10 @@ struct SavedGUI {
     var publicViewer: Bool = true
     var finishAction: String = "none"
     var disabledSources: [String] = []
+    var noMove: Bool = true
+    var skipJunk: Bool = true
+    var webJpeg: Bool = false
+    var remote: String = "gdrive"
 }
 
 func loadGUISettings() -> SavedGUI {
@@ -97,6 +152,10 @@ func loadGUISettings() -> SavedGUI {
         s.publicViewer = gui["publicViewer"] as? Bool ?? true
         s.finishAction = gui["finishAction"] as? String ?? "none"
         s.disabledSources = gui["disabledSources"] as? [String] ?? []
+        s.noMove = gui["noMove"] as? Bool ?? true
+        s.skipJunk = gui["skipJunk"] as? Bool ?? true
+        s.webJpeg = gui["webJpeg"] as? Bool ?? false
+        s.remote = gui["remote"] as? String ?? "gdrive"
     }
     if s.sources.isEmpty, let wizard = readJSON(wizardStateURL),
        let last = wizard["last"] as? [String: Any],
@@ -145,7 +204,11 @@ func saveGUISettings(_ s: SavedGUI) {
         "maxFiles": s.maxFiles,
         "publicViewer": s.publicViewer,
         "finishAction": s.finishAction,
-        "disabledSources": s.disabledSources
+        "disabledSources": s.disabledSources,
+        "noMove": s.noMove,
+        "skipJunk": s.skipJunk,
+        "webJpeg": s.webJpeg,
+        "remote": s.remote
     ], to: guiStateURL)
 }
 
@@ -217,10 +280,16 @@ final class DriveBrowser: ObservableObject {
     @Published var entries: [String] = []
     @Published var loading: Bool = false
     @Published var error: String = ""
-    let remote: String
+    @Published var remote: String
 
     init(remote: String) {
         self.remote = remote
+        load("")
+    }
+
+    func switchRemote(_ newRemote: String) {
+        guard newRemote != remote else { return }
+        remote = newRemote
         load("")
     }
 
@@ -447,6 +516,15 @@ final class Runner: ObservableObject {
     @Published var speedHistory: [Double] = []
     @Published var planText: String = ""
     @Published var planning = false
+    @Published var destURL: String = ""
+    @Published var doneFiles: Int = 0
+    @Published var totalFiles: Int = 0
+    @Published var filesPerSec: Double = 0
+    @Published var totalBytes: Int64 = 0
+    @Published var watching = false
+    @Published var dedupeOutput: String = ""
+    @Published var deduping = false
+    @Published var lastSourceName: String = ""
 
     private var statusTimer: Timer?
     private let statusURL = base.appendingPathComponent("gui_status.json")
@@ -478,6 +556,10 @@ final class Runner: ObservableObject {
     private var maxFiles = 0
     private var publicViewer = true
     private var finishAction = "none"
+    private var noMove = true
+    private var skipJunk = true
+    private var webJpeg = false
+    private var remote = "gdrive"
     private var cancelled = false
 
     deinit {
@@ -493,7 +575,8 @@ final class Runner: ObservableObject {
                scheduleEnabled: Bool = false, scheduleAt: String = "01:00",
                restoreAfterUpload: Bool = true, batchWorkers: Int = 1,
                maxFiles: Int = 0, publicViewer: Bool = true,
-               finishAction: String = "none") {
+               finishAction: String = "none", noMove: Bool = true,
+               skipJunk: Bool = true, webJpeg: Bool = false, remote: String = "gdrive") {
         guard !running else { return }
         let clean = sources.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -520,6 +603,17 @@ final class Runner: ObservableObject {
         self.maxFiles = max(0, maxFiles)
         self.publicViewer = publicViewer
         self.finishAction = finishAction
+        self.noMove = noMove
+        self.skipJunk = skipJunk
+        self.webJpeg = webJpeg
+        self.remote = remote
+        self.lastSourceName = shortPath(clean.first ?? "")
+        self.watching = false
+        self.destURL = ""
+        self.doneFiles = 0
+        self.totalFiles = 0
+        self.filesPerSec = 0
+        self.totalBytes = 0
         running = true
         cancelled = false
         paused = false
@@ -716,7 +810,10 @@ final class Runner: ObservableObject {
         let wizard = base.appendingPathComponent("wizard.py").path
         var args = [wizard, "--source", src,
                     "--batch-gb", String(format: "%.2f", batchGB),
+                    "--remote", remote, "--preflight",
                     "--no-launch", "--yes"]
+        if noMove { args.append("--no-move") }
+        if skipJunk { args.append("--skip-junk") }
         if maxFiles > 0 { args += ["--max-files", String(maxFiles)] }
         let own = (destinations[src] ?? "").trimmingCharacters(in: .newlines)
         var dest = own.isEmpty ? destination : own
@@ -743,8 +840,11 @@ final class Runner: ObservableObject {
         var args = [base.appendingPathComponent("uploader.py").path,
                     "--headless", "--start", "--transfers", String(transfers),
                     "--batch-workers", String(max(1, min(4, batchWorkers))),
+                    "--remote", remote,
                     "--status", statusURL.path]
         args.append(publicViewer ? "--public-viewer" : "--no-public-viewer")
+        if skipJunk { args.append("--skip-junk") }
+        if webJpeg { args += ["--web-jpeg", "2048"] }
         let cap = bwlimit.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cap.isEmpty { args += ["--bwlimit", cap] }
         if verifyChecksums { args.append("--checksums") }
@@ -837,7 +937,7 @@ final class Runner: ObservableObject {
             }
         case .upload:
             if code == 0 {
-                if restoreAfterUpload {
+                if restoreAfterUpload && !noMove && !watching {
                     restoreCurrent()
                 } else {
                     completeUpload()
@@ -992,6 +1092,86 @@ final class Runner: ObservableObject {
         }
     }
 
+    func startWatch(source: String, destination: String, remote: String,
+                    keepStructure: Bool, skipJunk: Bool, transfers: Int,
+                    publicViewer: Bool, webJpeg: Bool) {
+        guard !running else { return }
+        let src = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !src.isEmpty else { status = "Add at least one source folder"; return }
+        queue = [src]
+        queueIndex = 0
+        self.destination = destination
+        self.remote = remote
+        self.keepStructure = keepStructure
+        self.skipJunk = skipJunk
+        self.transfers = transfers
+        self.publicViewer = publicViewer
+        self.webJpeg = webJpeg
+        self.noMove = true
+        self.watching = true
+        self.lastSourceName = shortPath(src)
+        running = true
+        cancelled = false
+        paused = false
+        log = ""
+        progress = 0
+        batchRows = []
+        sourceProgress = [SourceProgress(id: src, name: shortPath(src), state: "Watching", fraction: 0)]
+        try? FileManager.default.removeItem(at: statusURL)
+        startStatusPolling()
+        // Update config.json first via wizard --dry-run? No, run uploader directly after writing config
+        let rp = destination.contains(":") ? String(destination.split(separator: ":", maxSplits: 1)[1]) : destination
+        var cfg = readJSON(configURL) ?? [:]
+        cfg["source_root"] = src
+        cfg["remote"] = remote
+        cfg["remote_path"] = rp.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        cfg["keep_structure"] = keepStructure
+        cfg["batch_plan"] = ""
+        writeJSON(cfg, to: configURL)
+        var args = [base.appendingPathComponent("uploader.py").path,
+                    "--headless", "--watch", "30",
+                    "--transfers", String(transfers),
+                    "--remote", remote,
+                    "--status", statusURL.path]
+        args.append(publicViewer ? "--public-viewer" : "--no-public-viewer")
+        if skipJunk { args.append("--skip-junk") }
+        if webJpeg { args += ["--web-jpeg", "2048"] }
+        status = "Watching \(shortPath(src)) every 30s…"
+        startProcess(args: args, mode: .upload)
+    }
+
+    func runDedupe(apply: Bool) {
+        guard !running && !deduping else { return }
+        deduping = true
+        dedupeOutput = ""
+        status = apply ? "Deduplicating Drive folder…" : "Checking Drive for duplicates…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: pythonPath)
+            p.arguments = [base.appendingPathComponent("uploader.py").path,
+                           apply ? "--dedupe-apply" : "--dedupe"]
+            p.currentDirectoryURL = base
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do { try p.run() } catch {
+                DispatchQueue.main.async {
+                    self.deduping = false
+                    self.status = error.localizedDescription
+                }
+                return
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            DispatchQueue.main.async {
+                self.deduping = false
+                self.dedupeOutput = text.isEmpty ? "No duplicate files found." : text
+                self.status = apply ? "Drive dedupe complete" : "Drive dedupe preview ready"
+            }
+        }
+    }
+
     func refreshStatus() {
         loadStatus()
     }
@@ -1017,14 +1197,22 @@ final class Runner: ObservableObject {
         if let phase = obj["phase"] as? String {
             paused = (phase == "paused")
             if let smsg = obj["status_msg"] as? String, !smsg.isEmpty,
-               phase == "retrying" || phase == "error" || phase == "waiting" {
+               phase == "retrying" || phase == "error" || phase == "waiting" || phase == "watching" {
                 status = smsg
             }
         }
-        if let overall = obj["overall"] as? [String: Any],
-           let speed = (overall["speed"] as? NSNumber)?.doubleValue {
-            speedHistory.append(speed)
-            if speedHistory.count > 120 { speedHistory.removeFirst(speedHistory.count - 120) }
+        if let url = obj["dest_url"] as? String, !url.isEmpty {
+            destURL = url
+        }
+        if let overall = obj["overall"] as? [String: Any] {
+            if let speed = (overall["speed"] as? NSNumber)?.doubleValue {
+                speedHistory.append(speed)
+                if speedHistory.count > 120 { speedHistory.removeFirst(speedHistory.count - 120) }
+            }
+            doneFiles = (overall["done_files"] as? NSNumber)?.intValue ?? doneFiles
+            totalFiles = (overall["files"] as? NSNumber)?.intValue ?? totalFiles
+            filesPerSec = (overall["files_per_sec"] as? NSNumber)?.doubleValue ?? filesPerSec
+            totalBytes = (overall["bytes"] as? NSNumber)?.int64Value ?? totalBytes
         }
         batchRows = arr.compactMap { d in
             guard let name = d["name"] as? String else { return nil }
@@ -1152,12 +1340,19 @@ struct DriveBrowserView: View {
 
 struct ContentView: View {
     @ObservedObject var runner: Runner
+    @ObservedObject var dropped: DroppedFolders
     @StateObject private var browser = DriveBrowser(remote: "gdrive")
     @State private var sources: [String]
     @State private var destination: String
     @State private var batchGB: Double
     @State private var keepStructure: Bool
     @State private var restoreAfterUpload: Bool
+    @State private var noMove: Bool
+    @State private var skipJunk: Bool
+    @State private var webJpeg: Bool
+    @State private var remote: String
+    @State private var remotes: [String]
+    @State private var showDedupe = false
     @State private var transfers: Int
     @State private var selectedBatchID: Int?
     @State private var bwlimit: String
@@ -1187,14 +1382,21 @@ struct ContentView: View {
     @State private var history: [RunRecord] = []
     @State private var ledger: LedgerInfo?
 
-    init(runner: Runner) {
+    init(runner: Runner, dropped: DroppedFolders) {
         self.runner = runner
+        self.dropped = dropped
         let s = loadGUISettings()
+        let avail = loadRemotes()
         _sources = State(initialValue: s.sources)
         _destination = State(initialValue: s.destination)
         _batchGB = State(initialValue: s.batchGB)
         _keepStructure = State(initialValue: s.keepStructure)
         _restoreAfterUpload = State(initialValue: s.restoreAfterUpload)
+        _noMove = State(initialValue: s.noMove)
+        _skipJunk = State(initialValue: s.skipJunk)
+        _webJpeg = State(initialValue: s.webJpeg)
+        _remote = State(initialValue: avail.contains(s.remote) ? s.remote : (avail.first ?? "gdrive"))
+        _remotes = State(initialValue: avail)
         _transfers = State(initialValue: s.transfers)
         _selectedBatchID = State(initialValue: nil)
         _bwlimit = State(initialValue: s.bwlimit)
@@ -1252,6 +1454,27 @@ struct ContentView: View {
         .onChange(of: publicViewer) { _ in persist() }
         .onChange(of: finishAction) { _ in persist() }
         .onChange(of: disabledSources) { _ in persist() }
+        .onChange(of: noMove) { _ in persist() }
+        .onChange(of: skipJunk) { _ in persist() }
+        .onChange(of: webJpeg) { _ in persist() }
+        .onChange(of: remote) { newRemote in
+            browser.switchRemote(newRemote)
+            if destination.contains(":") {
+                let rest = destination.split(separator: ":", maxSplits: 1).dropFirst().joined()
+                destination = "\(newRemote):\(rest)"
+            }
+            persist()
+        }
+        .onChange(of: dropped.pending) { incoming in
+            guard !incoming.isEmpty else { return }
+            for path in incoming where !sources.contains(path) {
+                sources.append(path)
+            }
+            dropped.pending.removeAll()
+        }
+        .onChange(of: runner.dedupeOutput) { text in
+            if !text.isEmpty && !runner.deduping { showDedupe = true }
+        }
         .onChange(of: runner.planText) { text in
             if !text.isEmpty && !runner.planning { showPlan = true }
         }
@@ -1259,8 +1482,39 @@ struct ContentView: View {
             if !running { refreshHistory() }
         }
         .onAppear {
+            remotes = loadRemotes()
+            browser.switchRemote(remote)
+            if !dropped.pending.isEmpty {
+                for path in dropped.pending where !sources.contains(path) {
+                    sources.append(path)
+                }
+                dropped.pending.removeAll()
+            }
             refreshHistory()
             runner.refreshStatus()
+        }
+        .sheet(isPresented: $showDedupe) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Google Drive duplicate check").font(.headline)
+                ScrollView {
+                    Text(runner.dedupeOutput)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 220)
+                HStack {
+                    Button("Close") { showDedupe = false }
+                    Spacer()
+                    Button("Dedupe now (keep newest)") {
+                        showDedupe = false
+                        runner.runDedupe(apply: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(20)
+            .frame(width: 560, height: 360)
         }
         .sheet(isPresented: $showDriveBrowser) {
             DriveBrowserView(browser: browser, destination: browserDestination)
@@ -1407,25 +1661,46 @@ struct ContentView: View {
     private var destinationBox: some View {
         GroupBox(label: Text("2 · Drive destination").bold()) {
             HStack(spacing: 10) {
+                Picker("Account", selection: $remote) {
+                    ForEach(remotes, id: \.self) { r in
+                        Text("\(r):").tag(r)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 105)
                 TextField("gdrive:UC/2026/Event/Dokum/Videos", text: $destination)
                     .textFieldStyle(.roundedBorder)
                 Button {
                     browsingSource = nil
+                    browser.switchRemote(remote)
                     browser.load(browser.path)
                     showDriveBrowser = true
                 } label: {
                     Label("Browse Drive…", systemImage: "folder")
                 }
                 Button("Open Drive") {
-                    if let url = URL(string: "https://drive.google.com/drive/my-drive") {
+                    let target = runner.destURL.isEmpty ? "https://drive.google.com/drive/my-drive" : runner.destURL
+                    if let url = URL(string: target) {
                         NSWorkspace.shared.open(url)
                     }
                 }
+                Menu("Account") {
+                    Button("Re-auth \(remote): in Terminal") {
+                        openRcloneInTerminal("config reconnect \(remote):")
+                    }
+                    Button("Add Drive account…") {
+                        openRcloneInTerminal("config")
+                    }
+                    Button("Reload accounts") {
+                        remotes = loadRemotes()
+                    }
+                }
+                .menuStyle(.borderlessButton).fixedSize()
             }
             .padding(.top, 4)
             Text(extendedMode
                  ? "Shared default. A source with its own destination (Extended mode) overrides this."
-                 : "Browse Drive… fills this path visually. Turn on Extended mode for a destination per source.")
+                 : "Browse Drive… fills this path visually. Switch accounts or re-auth anytime via Account.")
                 .font(.caption).foregroundStyle(.secondary).padding(.top, 2)
         }
     }
@@ -1453,12 +1728,21 @@ struct ContentView: View {
             .padding(.top, 4)
             Text("Smaller batches = more checkpoints and more Drive checks; single clips larger than the target get their own batch.")
                 .font(.caption).foregroundStyle(.secondary).padding(.top, 2)
-            Toggle("Preserve the source folder structure on Drive", isOn: $keepStructure)
+            Toggle("Upload directly without moving local files (recommended)", isOn: $noMove)
                 .padding(.top, 6)
+            Toggle("Preserve the source folder structure on Drive", isOn: $keepStructure)
+                .padding(.top, 2)
             Toggle("Restore original folders after upload", isOn: $restoreAfterUpload)
                 .padding(.top, 2)
-            Text("Moves files out of Batch folders back to their original folders when the queue finishes. Missing files are skipped; Batch folders are removed.")
+                .disabled(noMove)
+            Text(noMove
+                 ? "Zero-move mode: files stay untouched on your SSD and upload via rclone --files-from."
+                 : "Moves files into Batch folders and restores them when finished.")
                 .font(.caption).foregroundStyle(.secondary)
+            Toggle("Skip camera & OS junk (.THM, .LRV, .xmp, Thumbs.db)", isOn: $skipJunk)
+                .padding(.top, 2)
+            Toggle("Upload web-sized JPEG copies (2048px via macOS sips; originals untouched)", isOn: $webJpeg)
+                .padding(.top, 2)
             HStack(spacing: 12) {
                 Text("Simultaneous file uploads").font(.callout)
                 Stepper(value: $transfers, in: 1...16) {
@@ -1539,12 +1823,31 @@ struct ContentView: View {
                              batchWorkers: batchWorkers,
                              maxFiles: maxFiles,
                              publicViewer: publicViewer,
-                             finishAction: finishAction)
+                             finishAction: finishAction,
+                             noMove: noMove,
+                             skipJunk: skipJunk,
+                             webJpeg: webJpeg,
+                             remote: remote)
             } label: {
-                Label("Prepare & upload all", systemImage: "arrow.up.circle")
+                Label(noMove ? "Upload all" : "Prepare & upload all", systemImage: "arrow.up.circle")
             }
             .buttonStyle(.borderedProminent)
             .tint(.green)
+            .disabled(runner.running || enabledSources.isEmpty)
+
+            Button {
+                persist()
+                guard let first = enabledSources.first else {
+                    runner.status = "Enable a source folder to watch"
+                    return
+                }
+                runner.startWatch(source: first, destination: destination, remote: remote,
+                                  keepStructure: keepStructure, skipJunk: skipJunk,
+                                  transfers: transfers, publicViewer: publicViewer,
+                                  webJpeg: webJpeg)
+            } label: {
+                Label("Watch", systemImage: "eye.circle")
+            }
             .disabled(runner.running || enabledSources.isEmpty)
 
             Button {
@@ -1573,10 +1876,11 @@ struct ContentView: View {
             }
             .disabled(runner.running || runner.planning || enabledSources.isEmpty)
 
-            Button { runner.verifyDrive() } label: {
-                Label("Re-check Drive", systemImage: "checkmark.shield")
+            Menu("Tools") {
+                Button("Re-check Drive") { runner.verifyDrive() }
+                Button("Dedupe Drive folder…") { runner.runDedupe(apply: false) }
             }
-            .disabled(runner.running)
+            .disabled(runner.running || runner.deduping)
 
             Spacer()
 
@@ -1593,6 +1897,34 @@ struct ContentView: View {
                 ProgressView(value: runner.progress)
                 Text(String(format: "%.0f%%", runner.progress * 100))
                     .monospacedDigit().frame(width: 44, alignment: .trailing)
+                if runner.totalFiles > 0 {
+                    Text("\(runner.doneFiles)/\(runner.totalFiles) files" +
+                         (runner.filesPerSec > 0 ? String(format: " · %.1f/s", runner.filesPerSec) : ""))
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            if !runner.destURL.isEmpty {
+                HStack(spacing: 8) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(runner.destURL, forType: .string)
+                        runner.status = "Drive link copied to clipboard"
+                    } label: {
+                        Label("Copy Drive Link", systemImage: "link")
+                    }
+                    .controlSize(.small)
+                    Button {
+                        let name = runner.lastSourceName.isEmpty ? "Upload" : runner.lastSourceName
+                        let summary = "\(name) — \(runner.totalFiles) files (\(shortBytes(runner.totalBytes))) uploaded ✓ \(runner.destURL)"
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(summary, forType: .string)
+                        runner.status = "Chat summary copied to clipboard"
+                    } label: {
+                        Label("Copy Chat Summary", systemImage: "doc.on.doc")
+                    }
+                    .controlSize(.small)
+                    Spacer()
+                }
             }
             if !runner.sourceProgress.isEmpty {
                 ScrollView {
@@ -2133,7 +2465,11 @@ struct ContentView: View {
                                  maxFiles: maxFiles,
                                  publicViewer: publicViewer,
                                  finishAction: finishAction,
-                                 disabledSources: Array(disabledSources)))
+                                 disabledSources: Array(disabledSources),
+                                 noMove: noMove,
+                                 skipJunk: skipJunk,
+                                 webJpeg: webJpeg,
+                                 remote: remote))
     }
 }
 
@@ -2148,7 +2484,11 @@ struct MenuBarLabel: View {
         HStack(spacing: 4) {
             Image(systemName: runner.running ? "arrow.up.circle.fill" : "arrow.up.circle")
             if runner.running {
-                Text("\(Int((runner.progress * 100).rounded()))%").monospacedDigit()
+                if runner.totalFiles > 0 {
+                    Text("\(runner.doneFiles)/\(runner.totalFiles)").monospacedDigit()
+                } else {
+                    Text("\(Int((runner.progress * 100).rounded()))%").monospacedDigit()
+                }
             }
         }
     }
@@ -2163,11 +2503,19 @@ struct MenuBarView: View {
             Text(runner.status).font(.callout).lineLimit(2)
             ProgressView(value: runner.progress)
             HStack {
-                Text("\(Int((runner.progress * 100).rounded()))% done")
+                Text(runner.totalFiles > 0
+                     ? "\(runner.doneFiles)/\(runner.totalFiles) files (\(Int((runner.progress * 100).rounded()))%)"
+                     : "\(Int((runner.progress * 100).rounded()))% done")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if runner.running {
                     Button("Stop") { runner.stop() }
+                }
+            }
+            if !runner.destURL.isEmpty {
+                Button("Copy Drive Link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(runner.destURL, forType: .string)
                 }
             }
             Divider()
@@ -2185,11 +2533,12 @@ struct MenuBarView: View {
 
 @main
 struct FootageUploaderApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var runner = Runner()
 
     var body: some Scene {
         WindowGroup("Footage Uploader") {
-            ContentView(runner: runner)
+            ContentView(runner: runner, dropped: appDelegate.dropped)
         }
         .windowResizability(.contentMinSize)
 
