@@ -76,7 +76,7 @@ DEFAULT_CONFIG = {
         "Mantai Haloween 2026/Dokum/Videos"
     ),
     "transfers": 6,
-    "checkers": 8,
+    "checkers": 16,
     "chunk_size": "128M",
     "auto_advance": True,
     "autostart": True,
@@ -667,6 +667,11 @@ class App:
             str(self.cfg["checkers"]),
             "--drive-chunk-size",
             str(self.cfg["chunk_size"]),
+            "--fast-list",
+            "--drive-pacer-min-sleep",
+            "10ms",
+            "--drive-pacer-burst",
+            "200",
             "--stats",
             "2s",
             "--stats-log-level",
@@ -938,7 +943,7 @@ class App:
         self.save_state()
         if res["ok"]:
             with self.public_lock:
-                self.ensure_public_viewer(force=True)
+                self.ensure_public_viewer(force=False)
             self.log(f"verified: {b['name']} ({res['present']}/{len(b['files'])})")
             return "verified"
         self.log(f"verify mismatch: {b['name']} — {b['msg']}")

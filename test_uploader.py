@@ -595,6 +595,15 @@ class TestSilentFailureFixes(UploaderTestBase):
         self.assertEqual(prog2, 500)
         self.assertAlmostEqual(pct2, 50.0)
 
+    def test_upload_cmd_includes_small_file_drive_optimizations(self):
+        self.make_batch("Batch 01 - 1.0GB", [100])
+        app = self.app()
+        app.discover()
+        cmd = app.upload_cmd(app.batches[0])
+        self.assertIn("--fast-list", cmd)
+        self.assertEqual(cmd[cmd.index("--drive-pacer-min-sleep") + 1], "10ms")
+        self.assertEqual(cmd[cmd.index("--drive-pacer-burst") + 1], "200")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

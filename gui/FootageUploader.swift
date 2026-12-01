@@ -1461,7 +1461,7 @@ struct ContentView: View {
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 12) {
                 Text("Simultaneous file uploads").font(.callout)
-                Stepper(value: $transfers, in: 1...10) {
+                Stepper(value: $transfers, in: 1...16) {
                     Text("\(transfers)").monospacedDigit().frame(width: 22, alignment: .trailing)
                 }
             }
