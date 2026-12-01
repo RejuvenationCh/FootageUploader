@@ -327,6 +327,17 @@ class TestSilentFailureFixes(WizardTestBase):
         self.assertTrue((self.root / "day1" / "a.jpg").is_file())
         self.assertEqual(wizard.has_existing_batches(self.root), [])
 
+    def test_plan_batches_by_count_splits_evenly(self):
+        for i in range(8):
+            self.clip(f"f{i:02d}.jpg", 1000)
+        clips = wizard.scan_files(self.root)
+        batches = wizard.plan_batches_by_count(clips, 4)
+        self.assertEqual(len(batches), 4)
+        self.assertEqual([len(b["files"]) for b in batches], [2, 2, 2, 2])
+        single = wizard.plan_batches_by_count(clips, 1)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(len(single[0]["files"]), 8)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

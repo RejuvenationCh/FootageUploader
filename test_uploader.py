@@ -722,6 +722,42 @@ class TestV2Features(UploaderTestBase):
         self.assertEqual(out, dst)
         self.assertEqual(dst.read_bytes(), b"video-bytes")
 
+    def test_handle_line_parses_per_file_transferring_progress(self):
+        self.make_batch("Batch 01 - 1.0GB", [1000, 2000])
+        app = self.app()
+        app.discover()
+        b = app.batches[0]
+        b["status"] = "uploading"
+        line = json.dumps({
+            "level": "notice",
+            "msg": "stats",
+            "stats": {
+                "bytes": 640,
+                "speed": 320.0,
+                "transferring": [
+                    {"name": "C0001.MP4", "bytes": 640, "size": 1000, "percentage": 64}
+                ],
+            },
+        })
+        app._handle_line(line, b)
+        snap = app.status_snapshot()
+        rows = {f["name"]: f for f in snap["batches"][0]["files"]}
+        self.assertEqual(rows["C0001.MP4"]["status"], "uploading")
+        self.assertEqual(rows["C0001.MP4"]["pct"], 64)
+        self.assertEqual(rows["C0001.MP4"]["done"], 640)
+        self.assertEqual(rows["C0002.MP4"]["status"], "pending")
+
+    def test_verifying_keeps_overall_progress_at_100_percent(self):
+        self.make_batch("Batch 01 - 1.0GB", [1000, 2000])
+        app = self.app()
+        app.discover()
+        b = app.batches[0]
+        b["status"] = "verifying"
+        b["done"] = b["bytes"]
+        done, total, _, _ = app.overall()
+        self.assertEqual(done, total)
+        self.assertEqual(done, 3000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -50,6 +50,7 @@ final class DroppedFolders: ObservableObject {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let dropped = DroppedFolders()
+    var isRunning: (() -> Bool)?
 
     func application(_ application: NSApplication, open urls: [URL]) {
         let folders = urls.filter { url in
@@ -61,6 +62,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.dropped.pending.append(contentsOf: folders)
         }
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard isRunning?() == true else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Upload or verification is still running"
+        alert.informativeText = "Closing now will interrupt the current upload or Google Drive verification. Keep the app open until you see 'safe to close'."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Keep Open")
+        alert.addButton(withTitle: "Quit Anyway")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+}
+
+private func hasLegacyBatchFolders(_ sources: [String]) -> Bool {
+    let fm = FileManager.default
+    for src in sources {
+        guard let items = try? fm.contentsOfDirectory(atPath: src) else { continue }
+        if items.contains(where: { $0.range(of: #"^Batch\s+\d+"#, options: [.regularExpression, .caseInsensitive]) != nil }) {
+            return true
+        }
+    }
+    return false
 }
 private let guiStateURL = base.appendingPathComponent("gui_state.json")
 private let configURL = base.appendingPathComponent("config.json")
@@ -118,6 +141,8 @@ struct SavedGUI {
     var skipJunk: Bool = true
     var webJpeg: Bool = false
     var remote: String = "gdrive"
+    var batchMode: String = "size"
+    var batchCount: Int = 4
 }
 
 func loadGUISettings() -> SavedGUI {
@@ -156,6 +181,8 @@ func loadGUISettings() -> SavedGUI {
         s.skipJunk = gui["skipJunk"] as? Bool ?? true
         s.webJpeg = gui["webJpeg"] as? Bool ?? false
         s.remote = gui["remote"] as? String ?? "gdrive"
+        s.batchMode = gui["batchMode"] as? String ?? "size"
+        s.batchCount = max(2, min(20, (gui["batchCount"] as? NSNumber)?.intValue ?? 4))
     }
     if s.sources.isEmpty, let wizard = readJSON(wizardStateURL),
        let last = wizard["last"] as? [String: Any],
@@ -208,7 +235,9 @@ func saveGUISettings(_ s: SavedGUI) {
         "noMove": s.noMove,
         "skipJunk": s.skipJunk,
         "webJpeg": s.webJpeg,
-        "remote": s.remote
+        "remote": s.remote,
+        "batchMode": s.batchMode,
+        "batchCount": s.batchCount
     ], to: guiStateURL)
 }
 
@@ -224,9 +253,12 @@ struct RunRecord: Identifiable {
     let id = UUID()
     let when: String
     let source: String
+    let remote: String
     let remotePath: String
     let files: Int
     let bytes: Double
+    let verified: Bool
+    let destURL: String
 }
 
 struct LedgerInfo {
@@ -255,9 +287,12 @@ func loadHistory() -> [RunRecord] {
         guard let when = d["when"] as? String else { return nil }
         return RunRecord(when: when,
                          source: d["source"] as? String ?? "",
+                         remote: d["remote"] as? String ?? "gdrive",
                          remotePath: d["remote_path"] as? String ?? "",
                          files: (d["clips"] as? NSNumber)?.intValue ?? 0,
-                         bytes: (d["bytes"] as? NSNumber)?.doubleValue ?? 0)
+                         bytes: (d["bytes"] as? NSNumber)?.doubleValue ?? 0,
+                         verified: d["verified"] as? Bool ?? false,
+                         destURL: d["dest_url"] as? String ?? "")
     }
 }
 
@@ -402,7 +437,7 @@ struct BatchRow: Identifiable {
     let files: [UploadFileRow]
 
     var progress: Double {
-        if status == "verified" { return 1 }
+        if status == "verified" || status == "verifying" { return 1 }
         guard bytes > 0 else { return 0 }
         return min(1, max(0, Double(done) / Double(bytes)))
     }
@@ -413,6 +448,8 @@ struct UploadFileRow: Identifiable {
     let name: String
     let bytes: Int64
     let status: String
+    let pct: Int
+    let done: Int64
 }
 
 func shortBytes(_ n: Int64) -> String {
@@ -525,6 +562,8 @@ final class Runner: ObservableObject {
     @Published var dedupeOutput: String = ""
     @Published var deduping = false
     @Published var lastSourceName: String = ""
+    @Published var phase: String = ""
+    @Published var activeSource: String = ""
 
     private var statusTimer: Timer?
     private let statusURL = base.appendingPathComponent("gui_status.json")
@@ -560,6 +599,8 @@ final class Runner: ObservableObject {
     private var skipJunk = true
     private var webJpeg = false
     private var remote = "gdrive"
+    private var batchMode = "size"
+    private var batchCount = 4
     private var cancelled = false
 
     deinit {
@@ -576,7 +617,8 @@ final class Runner: ObservableObject {
                restoreAfterUpload: Bool = true, batchWorkers: Int = 1,
                maxFiles: Int = 0, publicViewer: Bool = true,
                finishAction: String = "none", noMove: Bool = true,
-               skipJunk: Bool = true, webJpeg: Bool = false, remote: String = "gdrive") {
+               skipJunk: Bool = true, webJpeg: Bool = false, remote: String = "gdrive",
+               batchMode: String = "size", batchCount: Int = 4) {
         guard !running else { return }
         let clean = sources.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -607,7 +649,11 @@ final class Runner: ObservableObject {
         self.skipJunk = skipJunk
         self.webJpeg = webJpeg
         self.remote = remote
+        self.batchMode = batchMode
+        self.batchCount = max(2, min(20, batchCount))
         self.lastSourceName = shortPath(clean.first ?? "")
+        self.activeSource = clean.first ?? ""
+        self.phase = "starting"
         self.watching = false
         self.destURL = ""
         self.doneFiles = 0
@@ -726,7 +772,8 @@ final class Runner: ObservableObject {
     }
 
     func requestPlan(sources: [String], destination: String, batchGB: Double,
-                     maxFiles: Int, keepStructure: Bool) {
+                     maxFiles: Int, keepStructure: Bool,
+                     batchMode: String = "size", batchCount: Int = 4) {
         guard !running else { status = "Stop the queue before planning"; return }
         let clean = sources.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -752,6 +799,8 @@ final class Runner: ObservableObject {
                             "--batch-gb", String(format: "%.2f", batchGB),
                             "--dry-run", "--yes",
                             "--plan-json", outURL.path]
+                if batchMode == "single" { args += ["--batch-count", "1"] }
+                else if batchMode == "count" { args += ["--batch-count", String(max(2, batchCount))] }
                 if maxFiles > 0 { args += ["--max-files", String(maxFiles)] }
                 if keepStructure { args.append("--keep-structure") }
                 let p = Process()
@@ -801,6 +850,7 @@ final class Runner: ObservableObject {
     private func prepareCurrent() {
         guard queueIndex < queue.count, !cancelled else { return }
         let src = queue[queueIndex]
+        activeSource = src
         if queueIndex < sourceProgress.count {
             sourceProgress[queueIndex].state = "Preparing"
             sourceProgress[queueIndex].fraction = 0
@@ -812,6 +862,8 @@ final class Runner: ObservableObject {
                     "--batch-gb", String(format: "%.2f", batchGB),
                     "--remote", remote, "--preflight",
                     "--no-launch", "--yes"]
+        if batchMode == "single" { args += ["--batch-count", "1"] }
+        else if batchMode == "count" { args += ["--batch-count", String(max(2, batchCount))] }
         if noMove { args.append("--no-move") }
         if skipJunk { args.append("--skip-junk") }
         if maxFiles > 0 { args += ["--max-files", String(maxFiles)] }
@@ -1036,6 +1088,8 @@ final class Runner: ObservableObject {
         endActivity()
         stopStatusPolling()
         status = message
+        phase = ok ? "done" : (cancelled ? "stopped" : "error")
+        activeSource = ""
         scheduledFor = nil
         if ok { progress = 1 }
         if !ok, queueIndex < sourceProgress.count {
@@ -1194,11 +1248,15 @@ final class Runner: ObservableObject {
         guard let data = try? Data(contentsOf: statusURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let arr = obj["batches"] as? [[String: Any]] else { return }
-        if let phase = obj["phase"] as? String {
-            paused = (phase == "paused")
+        if let p = obj["phase"] as? String {
+            phase = p
+            paused = (p == "paused")
             if let smsg = obj["status_msg"] as? String, !smsg.isEmpty,
-               phase == "retrying" || phase == "error" || phase == "waiting" || phase == "watching" {
+               p == "retrying" || p == "error" || p == "waiting" || p == "watching" || p == "verifying" || p == "done" {
                 status = smsg
+            }
+            if p == "verifying", queueIndex < sourceProgress.count {
+                sourceProgress[queueIndex].state = "Verifying"
             }
         }
         if let url = obj["dest_url"] as? String, !url.isEmpty {
@@ -1212,7 +1270,16 @@ final class Runner: ObservableObject {
             doneFiles = (overall["done_files"] as? NSNumber)?.intValue ?? doneFiles
             totalFiles = (overall["files"] as? NSNumber)?.intValue ?? totalFiles
             filesPerSec = (overall["files_per_sec"] as? NSNumber)?.doubleValue ?? filesPerSec
-            totalBytes = (overall["bytes"] as? NSNumber)?.int64Value ?? totalBytes
+            let oBytes = (overall["bytes"] as? NSNumber)?.int64Value ?? totalBytes
+            let oDone = (overall["done"] as? NSNumber)?.int64Value ?? 0
+            totalBytes = oBytes
+            if running && oBytes > 0 {
+                let frac = min(1.0, max(0.0, Double(oDone) / Double(oBytes)))
+                progress = (Double(queueIndex) + frac) / Double(max(1, queue.count))
+                if queueIndex < sourceProgress.count {
+                    sourceProgress[queueIndex].fraction = frac
+                }
+            }
         }
         batchRows = arr.compactMap { d in
             guard let name = d["name"] as? String else { return nil }
@@ -1234,7 +1301,9 @@ final class Runner: ObservableObject {
                         id: n,
                         name: n,
                         bytes: (fd["bytes"] as? NSNumber)?.int64Value ?? 0,
-                        status: fd["status"] as? String ?? "pending"
+                        status: fd["status"] as? String ?? "pending",
+                        pct: (fd["pct"] as? NSNumber)?.intValue ?? 0,
+                        done: (fd["done"] as? NSNumber)?.int64Value ?? 0
                     )
                 }
             )
@@ -1352,6 +1421,10 @@ struct ContentView: View {
     @State private var webJpeg: Bool
     @State private var remote: String
     @State private var remotes: [String]
+    @State private var batchMode: String
+    @State private var batchCount: Int
+    @State private var fileFilter: String = "all"
+    @State private var showAdvanced: Bool = false
     @State private var showDedupe = false
     @State private var transfers: Int
     @State private var selectedBatchID: Int?
@@ -1397,6 +1470,8 @@ struct ContentView: View {
         _webJpeg = State(initialValue: s.webJpeg)
         _remote = State(initialValue: avail.contains(s.remote) ? s.remote : (avail.first ?? "gdrive"))
         _remotes = State(initialValue: avail)
+        _batchMode = State(initialValue: s.batchMode)
+        _batchCount = State(initialValue: s.batchCount)
         _transfers = State(initialValue: s.transfers)
         _selectedBatchID = State(initialValue: nil)
         _bwlimit = State(initialValue: s.bwlimit)
@@ -1457,6 +1532,8 @@ struct ContentView: View {
         .onChange(of: noMove) { _ in persist() }
         .onChange(of: skipJunk) { _ in persist() }
         .onChange(of: webJpeg) { _ in persist() }
+        .onChange(of: batchMode) { _ in persist() }
+        .onChange(of: batchCount) { _ in persist() }
         .onChange(of: remote) { newRemote in
             browser.switchRemote(newRemote)
             if destination.contains(":") {
@@ -1707,95 +1784,126 @@ struct ContentView: View {
 
     private var batchBox: some View {
         GroupBox(label: Text("3 · Batching, speed & options").bold()) {
-            HStack(spacing: 10) {
-                Slider(value: $batchGB, in: 0.15...10, step: 0.05)
-                Text(batchGB < 1
-                     ? String(format: "%.2f GB", batchGB)
-                     : String(format: "%.1f GB", batchGB))
-                    .monospacedDigit().frame(width: 64, alignment: .trailing)
-                Stepper("", value: $batchGB, in: 0.15...10, step: 0.05).labelsHidden()
-                Menu("Presets") {
-                    Button("150 MB") { batchGB = 0.15 }
-                    Button("250 MB") { batchGB = 0.25 }
-                    Button("500 MB") { batchGB = 0.5 }
-                    Button("1 GB") { batchGB = 1 }
-                    Button("2 GB") { batchGB = 2 }
-                    Button("5 GB") { batchGB = 5 }
-                    Button("9 GB") { batchGB = 9 }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Text("Batching").font(.callout)
+                    Picker("Batching", selection: $batchMode) {
+                        Text("Single batch").tag("single")
+                        Text("Split into N").tag("count")
+                        Text("By size (GB)").tag("size")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 320)
                 }
-                .menuStyle(.borderlessButton).fixedSize()
-            }
-            .padding(.top, 4)
-            Text("Smaller batches = more checkpoints and more Drive checks; single clips larger than the target get their own batch.")
-                .font(.caption).foregroundStyle(.secondary).padding(.top, 2)
-            Toggle("Upload directly without moving local files (recommended)", isOn: $noMove)
-                .padding(.top, 6)
-            Toggle("Preserve the source folder structure on Drive", isOn: $keepStructure)
-                .padding(.top, 2)
-            Toggle("Restore original folders after upload", isOn: $restoreAfterUpload)
-                .padding(.top, 2)
-                .disabled(noMove)
-            Text(noMove
-                 ? "Zero-move mode: files stay untouched on your SSD and upload via rclone --files-from."
-                 : "Moves files into Batch folders and restores them when finished.")
-                .font(.caption).foregroundStyle(.secondary)
-            Toggle("Skip camera & OS junk (.THM, .LRV, .xmp, Thumbs.db)", isOn: $skipJunk)
-                .padding(.top, 2)
-            Toggle("Upload web-sized JPEG copies (2048px via macOS sips; originals untouched)", isOn: $webJpeg)
-                .padding(.top, 2)
-            HStack(spacing: 12) {
-                Text("Simultaneous file uploads").font(.callout)
-                Stepper(value: $transfers, in: 1...16) {
-                    Text("\(transfers)").monospacedDigit().frame(width: 22, alignment: .trailing)
+                .padding(.top, 4)
+
+                if batchMode == "count" {
+                    HStack(spacing: 12) {
+                        Text("Number of batches").font(.callout)
+                        Stepper(value: $batchCount, in: 2...20) {
+                            Text("\(batchCount) batches").monospacedDigit().frame(width: 72, alignment: .trailing)
+                        }
+                        Text("Automatically divides total size evenly into \(batchCount) batches.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if batchMode == "size" {
+                    HStack(spacing: 10) {
+                        Slider(value: $batchGB, in: 0.15...10, step: 0.05)
+                        Text(batchGB < 1
+                             ? String(format: "%.2f GB", batchGB)
+                             : String(format: "%.1f GB", batchGB))
+                            .monospacedDigit().frame(width: 64, alignment: .trailing)
+                        Stepper("", value: $batchGB, in: 0.15...10, step: 0.05).labelsHidden()
+                        Menu("Presets") {
+                            Button("150 MB") { batchGB = 0.15 }
+                            Button("250 MB") { batchGB = 0.25 }
+                            Button("500 MB") { batchGB = 0.5 }
+                            Button("1 GB") { batchGB = 1 }
+                            Button("2 GB") { batchGB = 2 }
+                            Button("5 GB") { batchGB = 5 }
+                            Button("9 GB") { batchGB = 9 }
+                        }
+                        .menuStyle(.borderlessButton).fixedSize()
+                    }
+                } else {
+                    Text("Uploads all files in 1 batch — fastest for 1,000+ small files (no split overhead).")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-            }
-            .padding(.top, 2)
-            Text("Off: files land flat. On: subfolders are recreated under the destination and verified by relative path.")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                Text("Parallel batches").font(.callout)
-                Stepper(value: $batchWorkers, in: 1...4) {
-                    Text("\(batchWorkers)").monospacedDigit().frame(width: 22, alignment: .trailing)
+
+                HStack(spacing: 18) {
+                    Toggle("Zero-move (leave SSD folders untouched)", isOn: $noMove)
+                    Toggle("Keep folder structure on Drive", isOn: $keepStructure)
+                    Toggle("Skip camera/OS junk", isOn: $skipJunk)
                 }
-                Text("1 = one batch at a time").font(.caption).foregroundStyle(.secondary)
-            }
-            HStack(spacing: 12) {
-                Text("Max files per batch").font(.callout)
-                Stepper(value: $maxFiles, in: 0...5000, step: 50) {
-                    Text(maxFiles == 0 ? "no limit" : "\(maxFiles)")
-                        .monospacedDigit().frame(width: 64, alignment: .trailing)
-                }
-                Text("0 = only the GB cap").font(.caption).foregroundStyle(.secondary)
-            }
-            Toggle("Make the Drive destination viewable by anyone with the link (previews)", isOn: $publicViewer)
-            HStack(spacing: 10) {
-                Picker("When the queue finishes", selection: $finishAction) {
-                    Text("Do nothing").tag("none")
-                    Text("Sleep the Mac").tag("sleep")
-                    Text("Eject the source SSD").tag("eject")
-                    Text("Quit the app").tag("quit")
-                }
-                .pickerStyle(.menu)
-            }
-            Divider().padding(.vertical, 4)
-            HStack(spacing: 10) {
-                Text("Bandwidth limit").font(.callout)
-                TextField("unlimited — e.g. 20M", text: $bwlimit)
-                    .textFieldStyle(.roundedBorder).frame(width: 150)
-                Text("empty = full speed").font(.caption).foregroundStyle(.secondary)
-            }
-            Toggle("Verify MD5 checksums after each batch (slower, catches corruption)", isOn: $verifyChecksums)
                 .padding(.top, 2)
-            Toggle("Write a per-file upload report (CSV in reports/)", isOn: $reportEnabled)
-            Toggle("Auto-create a Drive subfolder for each source", isOn: $autoSubfolder)
-            Toggle("Warn about duplicate filenames across sources", isOn: $detectDuplicates)
-            Toggle("Notify me when the queue finishes or fails", isOn: $notifications)
-            HStack(spacing: 10) {
-                Toggle("Schedule the start", isOn: $scheduleEnabled)
-                TextField("01:00", text: $scheduleAt)
-                    .textFieldStyle(.roundedBorder).frame(width: 64)
-                    .disabled(!scheduleEnabled)
-                Text("today or tomorrow, local time").font(.caption).foregroundStyle(.secondary)
+
+                if !noMove {
+                    Toggle("Restore original folders after upload", isOn: $restoreAfterUpload)
+                }
+
+                HStack(spacing: 16) {
+                    HStack(spacing: 8) {
+                        Text("Simultaneous uploads").font(.callout)
+                        Stepper(value: $transfers, in: 1...16) {
+                            Text("\(transfers)").monospacedDigit().frame(width: 24, alignment: .trailing)
+                        }
+                    }
+                    Toggle("Public Drive link (previews)", isOn: $publicViewer)
+                }
+
+                DisclosureGroup(isExpanded: $showAdvanced) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 12) {
+                            Text("Parallel batches").font(.callout)
+                            Stepper(value: $batchWorkers, in: 1...4) {
+                                Text("\(batchWorkers)").monospacedDigit().frame(width: 22, alignment: .trailing)
+                            }
+                            Text("1 = one batch at a time").font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 12) {
+                            Text("Max files per batch").font(.callout)
+                            Stepper(value: $maxFiles, in: 0...5000, step: 50) {
+                                Text(maxFiles == 0 ? "no limit" : "\(maxFiles)")
+                                    .monospacedDigit().frame(width: 64, alignment: .trailing)
+                            }
+                            Text("0 = only the GB cap").font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 10) {
+                            Text("Bandwidth limit").font(.callout)
+                            TextField("unlimited — e.g. 20M", text: $bwlimit)
+                                .textFieldStyle(.roundedBorder).frame(width: 150)
+                            Text("empty = full speed").font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 10) {
+                            Picker("When the queue finishes", selection: $finishAction) {
+                                Text("Do nothing").tag("none")
+                                Text("Sleep the Mac").tag("sleep")
+                                Text("Eject the source SSD").tag("eject")
+                                Text("Quit the app").tag("quit")
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        Toggle("Upload web-sized JPEG copies (2048px via macOS sips; originals untouched)", isOn: $webJpeg)
+                        Toggle("Verify MD5 checksums after each batch (slower, catches corruption)", isOn: $verifyChecksums)
+                        Toggle("Write a per-file upload report (CSV in reports/)", isOn: $reportEnabled)
+                        Toggle("Auto-create a Drive subfolder for each source", isOn: $autoSubfolder)
+                        Toggle("Warn about duplicate filenames across sources", isOn: $detectDuplicates)
+                        Toggle("Notify me when the queue finishes or fails", isOn: $notifications)
+                        HStack(spacing: 10) {
+                            Toggle("Schedule the start", isOn: $scheduleEnabled)
+                            TextField("01:00", text: $scheduleAt)
+                                .textFieldStyle(.roundedBorder).frame(width: 64)
+                                .disabled(!scheduleEnabled)
+                            Text("today or tomorrow, local time").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Text("Advanced options")
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.top, 2)
             }
         }
     }
@@ -1827,7 +1935,9 @@ struct ContentView: View {
                              noMove: noMove,
                              skipJunk: skipJunk,
                              webJpeg: webJpeg,
-                             remote: remote)
+                             remote: remote,
+                             batchMode: batchMode,
+                             batchCount: batchCount)
             } label: {
                 Label(noMove ? "Upload all" : "Prepare & upload all", systemImage: "arrow.up.circle")
             }
@@ -1860,17 +1970,20 @@ struct ContentView: View {
             Button { runner.stop() } label: { Label("Stop", systemImage: "stop.circle") }
                 .disabled(!runner.running)
 
-            Button {
-                showRestoreConfirm = true
-            } label: {
-                Label("Restore folders", systemImage: "arrow.uturn.backward.circle")
+            if !noMove || hasLegacyBatchFolders(sources) {
+                Button {
+                    showRestoreConfirm = true
+                } label: {
+                    Label("Restore folders", systemImage: "arrow.uturn.backward.circle")
+                }
+                .disabled(runner.running || sources.isEmpty)
             }
-            .disabled(runner.running || sources.isEmpty)
 
             Button {
                 runner.requestPlan(sources: enabledSources, destination: destination,
                                    batchGB: batchGB, maxFiles: maxFiles,
-                                   keepStructure: keepStructure)
+                                   keepStructure: keepStructure,
+                                   batchMode: batchMode, batchCount: batchCount)
             } label: {
                 Label("Plan only", systemImage: "list.bullet.rectangle")
             }
@@ -1893,6 +2006,31 @@ struct ContentView: View {
 
     private var progressBox: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if runner.running && runner.phase == "verifying" {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Upload finished — verifying files on Google Drive…")
+                            .font(.callout.weight(.semibold))
+                        Text("Please keep the app open until verification completes.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else if !runner.running && runner.phase == "done" {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green).font(.title3)
+                    Text("All \(runner.totalFiles) files (\(shortBytes(runner.totalBytes))) verified on Google Drive — safe to close.")
+                        .font(.callout.weight(.semibold))
+                    Spacer()
+                }
+                .padding(10)
+                .background(Color.green.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
             HStack(spacing: 12) {
                 ProgressView(value: runner.progress)
                 Text(String(format: "%.0f%%", runner.progress * 100))
@@ -2014,10 +2152,16 @@ struct ContentView: View {
                     .frame(width: 78, alignment: .leading)
                     .foregroundStyle(batchStatusColor(row.status))
                 HStack(spacing: 4) {
-                    ProgressView(value: row.progress).frame(width: 120)
-                    Text(String(format: "%3.0f%%", row.progress * 100))
-                        .font(.system(size: 10)).monospacedDigit()
-                        .frame(width: 34, alignment: .trailing)
+                    if row.status == "verifying" {
+                        ProgressView().controlSize(.mini)
+                        Text("Verifying on Drive…")
+                            .font(.system(size: 10)).foregroundStyle(.orange)
+                    } else {
+                        ProgressView(value: row.progress).frame(width: 120)
+                        Text(String(format: "%3.0f%%", row.progress * 100))
+                            .font(.system(size: 10)).monospacedDigit()
+                            .frame(width: 34, alignment: .trailing)
+                    }
                 }
                 .frame(width: 160, alignment: .leading)
             }
@@ -2059,9 +2203,34 @@ struct ContentView: View {
         return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private func filteredFiles(_ files: [UploadFileRow]) -> [UploadFileRow] {
+        let baseList: [UploadFileRow]
+        switch fileFilter {
+        case "active": baseList = files.filter { $0.status == "uploading" }
+        case "waiting": baseList = files.filter { $0.status == "pending" }
+        case "done": baseList = files.filter { $0.status == "done" }
+        default:
+            // Pin actively uploading files to the top so they are always visible immediately
+            let active = files.filter { $0.status == "uploading" }
+            let rest = files.filter { $0.status != "uploading" }
+            baseList = active + rest
+        }
+        return baseList
+    }
+
     private var fileGalleryView: some View {
-        GroupBox(label: HStack {
+        GroupBox(label: HStack(spacing: 10) {
             Text("Upload queue").bold()
+            Picker("Filter", selection: $fileFilter) {
+                Text("All").tag("all")
+                Text("Active").tag("active")
+                Text("Waiting").tag("waiting")
+                Text("Done").tag("done")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 240)
             Spacer()
             if let b = selectedBatch {
                 Text("\(b.count) files · \(shortBytes(b.bytes))").font(.caption).foregroundStyle(.secondary)
@@ -2071,19 +2240,20 @@ struct ContentView: View {
             }
         }) {
             if let b = selectedBatch, !b.files.isEmpty {
+                let rows = filteredFiles(b.files)
                 VStack(spacing: 2) {
                     HStack(spacing: 8) {
                         Text("").frame(width: 16)
                         Text("File").frame(maxWidth: .infinity, alignment: .leading)
                         Text("Size").frame(width: 70, alignment: .trailing)
-                        Text("Status").frame(width: 84, alignment: .leading)
+                        Text("Progress").frame(width: 150, alignment: .leading)
                     }
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
 
                     ScrollView {
                         LazyVStack(spacing: 1) {
-                            ForEach(b.files) { f in
+                            ForEach(rows) { f in
                                 HStack(spacing: 8) {
                                     Image(systemName: fileStatusIcon(f.status))
                                         .font(.caption)
@@ -2098,10 +2268,21 @@ struct ContentView: View {
                                         .font(.system(size: 10)).monospacedDigit()
                                         .foregroundStyle(.secondary)
                                         .frame(width: 70, alignment: .trailing)
-                                    Text(fileStatusText(f.status))
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(fileStatusColor(f.status))
-                                        .frame(width: 84, alignment: .leading)
+                                    HStack(spacing: 6) {
+                                        if f.status == "uploading" {
+                                            ProgressView(value: Double(f.pct), total: 100)
+                                                .frame(width: 96)
+                                            Text("\(f.pct)%")
+                                                .font(.system(size: 10)).monospacedDigit()
+                                                .foregroundStyle(Color.accentColor)
+                                                .frame(width: 38, alignment: .trailing)
+                                        } else {
+                                            Text(fileStatusText(f.status))
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(fileStatusColor(f.status))
+                                        }
+                                    }
+                                    .frame(width: 150, alignment: .leading)
                                 }
                                 .padding(.vertical, 2)
                                 .background(f.status == "uploading" ? Color.accentColor.opacity(0.10) : Color.clear)
@@ -2214,15 +2395,17 @@ struct ContentView: View {
                 .buttonStyle(.plain).help("Refresh history")
         }) {
             VStack(alignment: .leading, spacing: 6) {
-                if let l = ledger, l.verified < l.total {
+                if let l = ledger, l.verified < l.total, !(runner.running && runner.activeSource == l.source) {
                     HStack(spacing: 8) {
                         Image(systemName: "clock.arrow.circlepath").foregroundStyle(.orange)
                         Text("Unfinished: \(l.verified)/\(l.total) batches verified · \(shortPath(l.source))").lineLimit(1)
                         Spacer()
                         Button("Resume") { resume(source: l.source, destination: destination) }
                             .buttonStyle(.borderedProminent)
+                            .disabled(runner.running)
                         Button("Reset…") { showResetProgress = true }
                             .help("Forget verified/error progress and re-upload every batch")
+                            .disabled(runner.running)
                         Button {
                             deleteTarget = .unfinished(l.source)
                         } label: {
@@ -2231,17 +2414,35 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                         .help("Delete this unfinished record")
+                        .disabled(runner.running)
                     }
                 }
                 ForEach(history.prefix(4)) { run in
                     HStack(spacing: 8) {
+                        Image(systemName: run.verified ? "checkmark.circle.fill" : "clock")
+                            .foregroundStyle(run.verified ? .green : .secondary)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(shortPath(run.source)).lineLimit(1)
-                            Text("\(run.when) · \(run.files) files · \(run.remotePath)")
+                            HStack(spacing: 6) {
+                                Text(shortPath(run.source)).lineLimit(1)
+                                if run.verified {
+                                    Text("Verified")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            Text("\(run.when) · \(run.files) files · \(run.remote):\(run.remotePath)")
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
-                        Button("Resume") { resume(source: run.source, destination: "gdrive:" + run.remotePath) }
+                        if !run.destURL.isEmpty {
+                            Button("Open Drive") {
+                                if let u = URL(string: run.destURL) { NSWorkspace.shared.open(u) }
+                            }
+                        }
+                        Button(run.verified ? "Re-upload" : "Resume") {
+                            resume(source: run.source, destination: "\(run.remote):\(run.remotePath)")
+                        }
+                        .disabled(runner.running)
                         Button {
                             deleteTarget = .run(run)
                         } label: {
@@ -2250,6 +2451,7 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                         .help("Delete this history entry")
+                        .disabled(runner.running)
                     }
                 }
                 if history.isEmpty && (ledger?.verified ?? 0) >= (ledger?.total ?? 0) {
@@ -2469,7 +2671,9 @@ struct ContentView: View {
                                  noMove: noMove,
                                  skipJunk: skipJunk,
                                  webJpeg: webJpeg,
-                                 remote: remote))
+                                 remote: remote,
+                                 batchMode: batchMode,
+                                 batchCount: batchCount))
     }
 }
 
@@ -2539,6 +2743,9 @@ struct FootageUploaderApp: App {
     var body: some Scene {
         WindowGroup("Footage Uploader") {
             ContentView(runner: runner, dropped: appDelegate.dropped)
+                .onAppear {
+                    appDelegate.isRunning = { runner.running }
+                }
         }
         .windowResizability(.contentMinSize)
 

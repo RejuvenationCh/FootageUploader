@@ -918,7 +918,9 @@ class App:
                     if b is not None and objname in b.get("files", {}):
                         b.setdefault("done_files", set()).add(objname)
                         b.setdefault("active_files", set()).discard(objname)
-                        self.promote_active(b)
+                        b.setdefault("file_progress", {}).pop(objname, None)
+                        if not b.get("file_progress"):
+                            self.promote_active(b)
             stats = obj.get("stats")
             if isinstance(stats, dict):
                 with self.lock:
@@ -928,6 +930,32 @@ class App:
                         b["speed"] = float(stats.get("speed") or 0.0)
                         eta = stats.get("eta")
                         b["eta"] = float(eta) if eta not in (None, "") else None
+                        xfer = stats.get("transferring")
+                        if isinstance(xfer, list):
+                            fp: dict[str, dict] = {}
+                            done_set = b.setdefault("done_files", set())
+                            known = b.get("files", {})
+                            for item in xfer:
+                                if not isinstance(item, dict):
+                                    continue
+                                name = str(item.get("name") or "")
+                                if not name or name in done_set:
+                                    continue
+                                if known and name not in known:
+                                    continue
+                                size = int(item.get("size") or known.get(name, 0) or 0)
+                                sent = int(item.get("bytes") or 0)
+                                raw_pct = item.get("percentage")
+                                if raw_pct is not None:
+                                    pct = max(0, min(100, int(raw_pct)))
+                                elif size > 0:
+                                    pct = max(0, min(100, int(round(100.0 * sent / size))))
+                                else:
+                                    pct = 0
+                                fp[name] = {"pct": pct, "done": sent}
+                            b["file_progress"] = fp
+                            if fp:
+                                b["active_files"] = set(fp.keys())
             if level in ("error", "fatal", "critical"):
                 err = msg.strip()[:300]
                 with self.lock:
@@ -969,6 +997,7 @@ class App:
             b["started_at"] = time.time()
             b["done_files"] = set()
             b["active_files"] = set()
+            b["file_progress"] = {}
             b["last_error"] = ""
             self.promote_active(b)
             self.current = b
@@ -1073,9 +1102,11 @@ class App:
                     self.proc = None
                 if self.current is b:
                     self.current = None
-                b["done"] = 0
                 b["speed"] = 0.0
                 b["eta"] = None
+                b["file_progress"] = {}
+                if rc != 0:
+                    b["done"] = 0
         finally:
             b.pop("retry_list_file", None)
             b.pop("staging_dir", None)
@@ -1096,13 +1127,24 @@ class App:
 
         with self.lock:
             b["status"] = "verifying"
+            b["done"] = b["bytes"]
+            b["done_files"] = set(b["files"])
+            b["active_files"] = set()
             self.phase = "verifying"
+            self.status_msg = f"Verifying {b['count']} file(s) on Google Drive… please wait"
+        self.write_status_snapshot(force=True)
         checksums = bool(self.cfg.get("verify_checksums"))
         local_hashes: dict[str, str] = {}
         if checksums:
+            with self.lock:
+                self.status_msg = f"Hashing {b['count']} local file(s) for MD5 verify…"
+            self.write_status_snapshot(force=True)
             self.log(f"hashing {b['count']} local files for checksum verify…")
             local_hashes = self._local_hashes_for(b)
             b["local_hashes"] = local_hashes
+            with self.lock:
+                self.status_msg = f"Comparing {b['count']} file(s) against Google Drive…"
+            self.write_status_snapshot(force=True)
             self.log("local hashes done; comparing with Drive…")
         try:
             with self.remote_lock:
@@ -1495,8 +1537,9 @@ class App:
                     with self.lock:
                         if self.phase != "done":
                             self.phase = "done"
-                            self.status_msg = "all batches uploaded and verified"
+                            self.status_msg = "All batches uploaded and verified on Drive — safe to close"
                             self.log("ALL DONE — every clip is verified on Drive")
+                            self._mark_wizard_history_verified()
                             self._celebrate()
                         self.armed = False
                         self.cv.notify_all()
@@ -1515,6 +1558,29 @@ class App:
             for t in workers:
                 t.join(timeout=2)
 
+    def _mark_wizard_history_verified(self) -> None:
+        wpath = BASE / "wizard_state.json"
+        wstate = load_json(wpath, None)
+        if not isinstance(wstate, dict):
+            return
+        src = str(self.cfg.get("source_root") or "")
+        rpath = str(self.cfg.get("remote_path") or "")
+        changed = False
+        for entry in reversed(wstate.get("history") or []):
+            if isinstance(entry, dict) and entry.get("source") == src and entry.get("remote_path") == rpath:
+                entry["verified"] = True
+                if self.dest_url:
+                    entry["dest_url"] = self.dest_url
+                changed = True
+                break
+        if changed:
+            tmp = wpath.with_suffix(".json.tmp")
+            try:
+                tmp.write_text(json.dumps(wstate, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, wpath)
+            except OSError:
+                pass
+
     def _celebrate(self) -> None:
         try:
             subprocess.Popen(
@@ -1530,7 +1596,7 @@ class App:
         done = 0
         speed = 0.0
         for b in self.batches:
-            if b["status"] == "verified":
+            if b["status"] in ("verified", "verifying"):
                 done += b["bytes"]
             else:
                 base = int(b.get("present_bytes", 0) or 0)
@@ -1820,15 +1886,20 @@ class App:
     def _file_rows(self, b: dict) -> list[dict]:
         done = b.get("done_files", set())
         active = b.get("active_files", set()) if b.get("status") == "uploading" else set()
+        fp = b.get("file_progress") or {}
         rows = []
         for name in sorted(b.get("files", {})):
-            if b.get("status") == "verified" or name in done:
-                st = "done"
-            elif name in active:
+            size = b["files"][name]
+            if b.get("status") in ("verified", "verifying") or name in done:
+                st, pct, sent = "done", 100, size
+            elif name in active or name in fp:
+                info = fp.get(name) or {}
                 st = "uploading"
+                pct = int(info.get("pct") or 0)
+                sent = int(info.get("done") or 0)
             else:
-                st = "pending"
-            rows.append({"name": name, "bytes": b["files"][name], "status": st})
+                st, pct, sent = "pending", 0, 0
+            rows.append({"name": name, "bytes": size, "status": st, "pct": pct, "done": sent})
         return rows
 
     def status_snapshot(self) -> dict:
@@ -1890,7 +1961,17 @@ class App:
             snap["overall"]["done"],
             snap["overall"]["done_files"],
             int(snap["overall"]["speed"]),
-            tuple((b["name"], b["status"], b["done"], b["present"], b["msg"]) for b in snap["batches"]),
+            tuple(
+                (
+                    b["name"],
+                    b["status"],
+                    b["done"],
+                    b["present"],
+                    b["msg"],
+                    tuple((f["name"], f["pct"]) for f in b["files"] if f["status"] == "uploading"),
+                )
+                for b in snap["batches"]
+            ),
         )
         if not force and sig == self._last_snap_sig:
             return

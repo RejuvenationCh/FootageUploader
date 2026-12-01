@@ -245,6 +245,51 @@ def plan_batches(
     return batches
 
 
+def plan_batches_by_count(clips: list[dict], batch_count: int) -> list[dict]:
+    """Divide clips contiguously into N roughly equal-sized batches."""
+    ordered = sorted(
+        clips, key=lambda c: (c["group"].lower(), c["rel"].as_posix().lower())
+    )
+    if not ordered:
+        return []
+    n = max(1, min(int(batch_count), len(ordered)))
+    if n == 1:
+        total = sum(c["size"] for c in ordered)
+        return [{"name": batch_name(1, total), "files": ordered, "bytes": total}]
+
+    total_bytes = sum(c["size"] for c in ordered)
+    raw: list[list[dict]] = []
+    idx = 0
+    remaining_bytes = total_bytes
+    for rem_batches in range(n, 0, -1):
+        if idx >= len(ordered):
+            break
+        if rem_batches == 1:
+            chunk = ordered[idx:]
+            idx = len(ordered)
+        else:
+            target = remaining_bytes / rem_batches
+            chunk = []
+            cur_bytes = 0
+            # Leave at least (rem_batches - 1) files for the remaining batches
+            max_end = len(ordered) - (rem_batches - 1)
+            while idx < max_end:
+                c = ordered[idx]
+                if chunk and cur_bytes + c["size"] > target and abs((cur_bytes + c["size"]) - target) > abs(cur_bytes - target):
+                    break
+                chunk.append(c)
+                cur_bytes += c["size"]
+                idx += 1
+            remaining_bytes -= cur_bytes
+        if chunk:
+            raw.append(chunk)
+
+    return [
+        {"name": batch_name(i, sum(c["size"] for c in files)), "files": files, "bytes": sum(c["size"] for c in files)}
+        for i, files in enumerate(raw, 1)
+    ]
+
+
 def total_clips(clips) -> int:
     return len(clips)
 
@@ -643,10 +688,14 @@ def run(args) -> int:
         return fail(f"batch size must be between {MIN_BATCH_GB:g} and {MAX_BATCH_GB:g} GB")
 
     max_files = max(0, int(getattr(args, "max_files", 0) or 0))
-    target = int(gb * 1e9)
-    min_bytes = int(MIN_BATCH_GB * 1e9)
-    max_bytes = int(MAX_BATCH_GB * 1e9)
-    batches = plan_batches(clips, target, min_bytes, max_bytes, max_files=max_files)
+    batch_count = max(0, int(getattr(args, "batch_count", 0) or 0))
+    if batch_count >= 1:
+        batches = plan_batches_by_count(clips, batch_count)
+    else:
+        target = int(gb * 1e9)
+        min_bytes = int(MIN_BATCH_GB * 1e9)
+        max_bytes = int(MAX_BATCH_GB * 1e9)
+        batches = plan_batches(clips, target, min_bytes, max_bytes, max_files=max_files)
     say()
     print_plan(batches, clips)
     if getattr(args, "plan_json", None):
@@ -735,6 +784,7 @@ def finish(root, remote, state, cfg, args, *, clips, total, reused,
     entry = {
         "when": now_iso(),
         "source": str(root),
+        "remote": remote,
         "remote_path": dest_only,
         "clips": clips,
         "bytes": total,
@@ -742,6 +792,8 @@ def finish(root, remote, state, cfg, args, *, clips, total, reused,
         "max_files": max(0, int(getattr(args, "max_files", 0) or 0)),
         "reused_layout": reused,
         "keep_structure": bool(keep_structure),
+        "verified": False,
+        "dest_url": "",
     }
     remember_run(state, entry)
     save_state(state)
@@ -804,6 +856,8 @@ def main(argv=None) -> int:
     parser.add_argument("--source", help="folder containing this event's MP4 clips")
     parser.add_argument("--remote-path", help="Drive destination (gdrive:path or path)")
     parser.add_argument("--batch-gb", type=float, help="batch size in GB (0.15–10, default 9; 0.15 = 150 MB)")
+    parser.add_argument("--batch-count", type=int, default=0,
+                        help="auto-split total size evenly into N batches (overrides --batch-gb)")
     parser.add_argument("--max-files", type=int, default=0,
                         help="maximum files per batch (0 = no limit)")
     parser.add_argument("--plan-json", default=None,
