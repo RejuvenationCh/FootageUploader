@@ -1,0 +1,72 @@
+{
+  "gui/FootageUploader.swift": {
+    "mtime": 1796103145.558625,
+    "ast_hash": "9c589d925d2a67a88dbd5b188ccef369",
+    "semantic_hash": "9c589d925d2a67a88dbd5b188ccef369"
+  },
+  "gui/FootageUploader.v2.swift": {
+    "mtime": 1794039935.7959743,
+    "ast_hash": "21f459fd807917b90085c0ad2cf80aad",
+    "semantic_hash": "21f459fd807917b90085c0ad2cf80aad"
+  },
+  "gui/build_gui.sh": {
+    "mtime": 1793672615.3465607,
+    "ast_hash": "9da92f4444fef2a789ace5b3089c53fd",
+    "semantic_hash": "9da92f4444fef2a789ace5b3089c53fd"
+  },
+  "restore.py": {
+    "mtime": 1793803283.218637,
+    "ast_hash": "9237e5739ecc408a74f03b7977dd65c3",
+    "semantic_hash": "9237e5739ecc408a74f03b7977dd65c3"
+  },
+  "test_restore.py": {
+    "mtime": 1793803259.9255545,
+    "ast_hash": "fd2fd3f7f8be961ea74f0c522cd2151e",
+    "semantic_hash": "fd2fd3f7f8be961ea74f0c522cd2151e"
+  },
+  "test_uploader.py": {
+    "mtime": 1796103010.4557796,
+    "ast_hash": "5d01e9da92ffda2ace8abacf051d9226",
+    "semantic_hash": "5d01e9da92ffda2ace8abacf051d9226"
+  },
+  "test_wizard.py": {
+    "mtime": 1796102998.6454716,
+    "ast_hash": "93243f624d6afbe9b017aa0307c978a7",
+    "semantic_hash": "93243f624d6afbe9b017aa0307c978a7"
+  },
+  "uploader.py": {
+    "mtime": 1796103060.1022182,
+    "ast_hash": "b63c388ee40d626ee9447f537aa12043",
+    "semantic_hash": "b63c388ee40d626ee9447f537aa12043"
+  },
+  "wizard.py": {
+    "mtime": 1796103087.1787894,
+    "ast_hash": "9ebe529ba636c1e1e136b2cc58c13f02",
+    "semantic_hash": "9ebe529ba636c1e1e136b2cc58c13f02"
+  },
+  "OWN_CLIENT_ID.md": {
+    "mtime": 1794039935.7840235,
+    "ast_hash": "f6029b0e9c1c7bfe01997ab513c6ec31",
+    "semantic_hash": "f6029b0e9c1c7bfe01997ab513c6ec31"
+  },
+  "README.md": {
+    "mtime": 1794039952.8455358,
+    "ast_hash": "03427384ddfd1600fbcefe76e97772e0",
+    "semantic_hash": "03427384ddfd1600fbcefe76e97772e0"
+  },
+  "gui/gui-running.png": {
+    "mtime": 1793672707.458893,
+    "ast_hash": "ac9a6b90e3b83dc55e9365b0938a08d5",
+    "semantic_hash": "ac9a6b90e3b83dc55e9365b0938a08d5"
+  },
+  "gui/screenshot-options.png": {
+    "mtime": 1793681279.1446114,
+    "ast_hash": "4c90cca073ccb457fe08d9bf29c1da31",
+    "semantic_hash": "4c90cca073ccb457fe08d9bf29c1da31"
+  },
+  "uploader-running.png": {
+    "mtime": 1793624539.9314952,
+    "ast_hash": "d484fbc35e9997cdd6b13cad85953657",
+    "semantic_hash": "d484fbc35e9997cdd6b13cad85953657"
+  }
+}

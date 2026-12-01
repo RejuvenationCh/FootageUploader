@@ -1,0 +1,1865 @@
+#!/usr/bin/env python3
+"""Mantai Halloween 2026 -> Google Drive batch uploader.
+
+Uploads every clip inside each local "Batch NN - x.xGB" folder FLAT into the
+Drive folder set in config.json (no batch subfolders are created on Drive),
+then verifies name + size for every single clip, keeps a ledger so a re-run
+resumes exactly where it stopped, and retries transient network failures.
+
+Nothing is ever deleted on either side.
+
+Interactive keys:
+    space  start / pause (pause stops the current rclone run; resume continues)
+    a      toggle auto-advance   n  upload the next queued batch
+    v      re-check Drive now    r  reset failed batches and retry
+    o      open the Drive folder in the browser
+    q      quit (progress is saved; relaunch to resume)
+
+Run:  python3 uploader.py             (TUI)
+      python3 uploader.py --headless  (plain log, still uploads)
+      python3 uploader.py --verify    (check only, uploads nothing)
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import csv
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from datetime import datetime, timedelta
+from pathlib import Path
+
+try:
+    import curses
+except Exception:  # pragma: no cover - only missing on non-unix
+    curses = None
+
+
+BASE = Path(__file__).resolve().parent
+RCLONE_LOCAL = BASE / "bin" / "rclone"
+RCONF = BASE / "rclone.conf"
+CONFIG_PATH = BASE / "config.json"
+STATE_PATH = BASE / "state.json"
+LOG_PATH = BASE / "upload.log"
+
+SKIP_FILES = {
+    ".DS_Store",
+    "_manifest.csv",
+    "_README_upload.md",
+    "_undo_batches.sh",
+    "Start Upload.command",
+    "New Upload.command",
+}
+
+DEFAULT_CONFIG = {
+    "source_root": (
+        "/Volumes/Chris - T7/UC/Organisasi SSD/Infinity/Events/"
+        "4. Mantai Haloween 2026/Dokum/1. All Vids"
+    ),
+    "remote": "gdrive",
+    "remote_path": (
+        "UC/2026/Organisasi/INFINITY/Event/"
+        "Mantai Haloween 2026/Dokum/Videos"
+    ),
+    "transfers": 6,
+    "checkers": 8,
+    "chunk_size": "128M",
+    "auto_advance": True,
+    "autostart": True,
+    "keep_structure": False,
+    "max_retries": 6,
+    "bwlimit": "",
+    "verify_checksums": False,
+    "report_dir": "",
+    "schedule_at": "",
+    "status_path": "",
+    "public_viewer": True,
+    "batch_workers": 1,
+}
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def human_bytes(n) -> str:
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "—"
+    if n < 1000:
+        return f"{int(n)} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1000.0
+        if n < 1000 or unit == "TB":
+            return f"{n:.2f} {unit}"
+    return f"{n:.2f} TB"
+
+
+def human_speed(n) -> str:
+    if not n:
+        return "—"
+    return human_bytes(n) + "/s"
+
+
+def human_eta(sec) -> str:
+    try:
+        sec = int(sec)
+    except (TypeError, ValueError):
+        return "—"
+    if sec <= 0:
+        return "—"
+    if sec >= 3600:
+        return f"{sec // 3600}h {(sec % 3600) // 60:02d}m"
+    if sec >= 60:
+        return f"{sec // 60}m {sec % 60:02d}s"
+    return f"{sec}s"
+
+
+def load_json(path: Path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return default
+    except (json.JSONDecodeError, OSError):
+        return default
+
+
+def clean_logs(log_path: Path, reports_dir: Path) -> int:
+    """Delete upload.log and report CSVs; never touches the resume ledger."""
+    removed = 0
+    try:
+        log_path.unlink()
+        removed += 1
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    if reports_dir.is_dir():
+        for path in reports_dir.iterdir():
+            if path.is_file() and path.suffix.lower() == ".csv":
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
+def load_config(path: Path) -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update(load_json(path, {}) or {})
+    return cfg
+
+
+def apply_cli_overrides(cfg: dict, args) -> dict:
+    """Apply command-line switches that override config.json values."""
+    if getattr(args, "start", False):
+        cfg["autostart"] = True
+    transfers = getattr(args, "transfers", None)
+    if transfers:
+        cfg["transfers"] = int(transfers)
+    bwlimit = getattr(args, "bwlimit", None)
+    if bwlimit is not None:
+        cfg["bwlimit"] = str(bwlimit)
+    report = getattr(args, "report", None)
+    if report:
+        cfg["report_dir"] = str(report)
+    schedule = getattr(args, "schedule", None)
+    if schedule:
+        cfg["schedule_at"] = str(schedule)
+    if getattr(args, "checksums", False):
+        cfg["verify_checksums"] = True
+    status = getattr(args, "status", None)
+    if status:
+        cfg["status_path"] = str(status)
+    public_viewer = getattr(args, "public_viewer", None)
+    if public_viewer is not None:
+        cfg["public_viewer"] = bool(public_viewer)
+    workers = getattr(args, "batch_workers", None)
+    if workers is not None:
+        cfg["batch_workers"] = max(1, min(4, int(workers)))
+    return cfg
+
+
+def next_run_time(at: str, now: datetime | None = None) -> datetime:
+    """Next local datetime for an 'HH:MM' schedule (today if still ahead)."""
+    now = now or datetime.now()
+    hour, minute = (int(part) for part in at.strip().split(":", 1))
+    when = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if when <= now:
+        when = when.replace(day=when.day) + timedelta(days=1)
+    return when
+
+
+def load_manifest(root: Path) -> dict:
+    """{batch_folder: {file: bytes}} from _manifest.csv written by the batcher."""
+    path = root / "_manifest.csv"
+    out: dict[str, dict[str, int]] = {}
+    if not path.exists():
+        return out
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                batch = (row.get("batch_folder") or "").strip()
+                name = (row.get("path") or row.get("file") or "").strip()
+                if not batch or not name:
+                    continue
+                try:
+                    size = int(row.get("bytes") or 0)
+                except ValueError:
+                    continue
+                out.setdefault(batch, {})[name] = size
+    except OSError:
+        pass
+    return out
+
+
+class RcloneError(RuntimeError):
+    pass
+
+
+class App:
+    def __init__(self, cfg: dict, config_path: Path = CONFIG_PATH):
+        self.cfg = cfg
+        self.config_path = config_path
+        self.rclone = RCLONE_LOCAL if RCLONE_LOCAL.exists() else shutil.which("rclone")
+        if not self.rclone:
+            raise SystemExit(
+                "rclone binary not found. Expected it at bin/rclone next to uploader.py"
+            )
+        self.rclone = str(self.rclone)
+
+        self.lock = threading.RLock()
+        self.cv = threading.Condition(self.lock)
+        self.batches: list[dict] = []
+        self.expected: dict[str, dict[str, int]] = {}
+        self.quit = False
+        self.armed = bool(cfg.get("autostart", True))
+        self.auto = bool(cfg.get("auto_advance", True))
+        self.manual_single = False
+        self.force_verify = False
+        self.phase = "starting"
+        self.status_msg = "Starting…"
+        self.current: dict | None = None
+        self.proc: subprocess.Popen | None = None
+        self.procs: set[subprocess.Popen] = set()
+        self.pause_requested = False
+        self.worker_failed = False
+        self.remote_lock = threading.Lock()
+        self.public_lock = threading.Lock()
+        self.logs: deque = deque(maxlen=4)
+        self.last_error = ""
+        self.remote_count = 0
+        self.remote_bytes = 0
+        self.local_ok = False
+        self.dest_url = ""
+        self.dest_id = ""
+        self.public_ensured = False
+        self.worker: threading.Thread | None = None
+        self.ready = False
+        self.state = load_json(STATE_PATH, {"batches": {}}) or {"batches": {}}
+        self.remote_hashes: dict[str, list[str]] = {}
+        self.local_hashes: dict[str, str] = {}
+        report_dir = str(cfg.get("report_dir") or "").strip()
+        if report_dir:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            self.report_path = Path(report_dir).expanduser() / f"upload-report-{stamp}.csv"
+        else:
+            self.report_path = None
+        status_path = str(cfg.get("status_path") or "").strip()
+        self.status_path = Path(status_path).expanduser() if status_path else None
+
+    # ------------------------------------------------------------------ log
+    def log(self, msg: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        with self.lock:
+            self.logs.append(f"{stamp}  {msg}")
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(f"{now_iso()}  {msg}\n")
+        except OSError:
+            pass
+
+    def save_state(self) -> None:
+        data = {
+            "version": 1,
+            "updated": now_iso(),
+            "source_root": str(self.cfg.get("source_root", "")),
+            "batches": {
+                b["name"]: {
+                    "status": b["status"],
+                    "clips": b["count"],
+                    "bytes": b["bytes"],
+                    "verified_at": b.get("verified_at"),
+                }
+                for b in self.batches
+            },
+        }
+        tmp = STATE_PATH.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            os.replace(tmp, STATE_PATH)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------- discovery
+    def discover(self) -> None:
+        root = Path(self.cfg["source_root"])
+        if not root.is_dir():
+            raise RcloneError(f"source folder not available: {root}")
+        self.expected = load_manifest(root)
+
+        dirs = [
+            p
+            for p in sorted(root.iterdir())
+            if p.is_dir() and re.match(r"Batch\s+\d+", p.name)
+        ]
+        dirs.sort(key=lambda p: int(re.search(r"(\d+)", p.name).group(1)))
+
+        seen = set()
+        batches = []
+        for idx, folder in enumerate(dirs, 1):
+            files, other = {}, 0
+            if self.keep_structure():
+                for f in sorted(folder.rglob("*")):
+                    if not f.is_file():
+                        continue
+                    rel = f.relative_to(folder)
+                    if any(part.startswith(".") for part in rel.parts):
+                        continue
+                    if rel.name.startswith("._") or rel.name in SKIP_FILES:
+                        continue
+                    try:
+                        files[rel.as_posix()] = f.stat().st_size
+                    except OSError:
+                        pass
+            else:
+                for f in sorted(folder.iterdir()):
+                    if not f.is_file():
+                        continue
+                    if f.name.startswith(".") or f.name in SKIP_FILES:
+                        continue
+                    try:
+                        files[f.name] = f.stat().st_size
+                    except OSError:
+                        pass
+            name = folder.name
+            seen.add(name)
+            b = {
+                "idx": idx,
+                "name": name,
+                "dir": folder,
+                "files": files,
+                "count": len(files),
+                "bytes": sum(files.values()),
+                "other_files": other,
+                "status": "pending",
+                "retries": 0,
+                "done": 0,
+                "speed": 0.0,
+                "eta": None,
+                "present": 0,
+                "present_bytes": 0,
+                "dups": 0,
+                "msg": "",
+                "verified_at": None,
+                "started_at": None,
+                "local_ok": True,
+            }
+            batches.append(b)
+
+        # manifest entries whose folder is missing on disk
+        for name in self.expected:
+            if name not in seen:
+                batches.append(
+                    {
+                        "idx": len(batches) + 1,
+                        "name": name,
+                        "dir": root / name,
+                        "files": {},
+                        "count": 0,
+                        "bytes": 0,
+                        "other_files": 0,
+                        "status": "local_error",
+                        "retries": 0,
+                        "done": 0,
+                        "speed": 0.0,
+                        "eta": None,
+                        "present": 0,
+                        "present_bytes": 0,
+                        "dups": 0,
+                        "msg": "folder missing on disk",
+                        "verified_at": None,
+                        "started_at": None,
+                        "local_ok": False,
+                    }
+                )
+
+        # restore ledger, then re-validate locally (only for this same source)
+        saved_state = self.state if isinstance(self.state, dict) else {}
+        same_source = (
+            str(saved_state.get("source_root") or "")
+            == str(self.cfg.get("source_root", ""))
+        )
+        saved = (saved_state.get("batches") or {}) if same_source else {}
+        for b in batches:
+            old = saved.get(b["name"]) or {}
+            if b["local_ok"] and b["count"]:
+                b["status"] = old.get("status") if old.get("status") in ("verified", "pending") else "pending"
+                b["verified_at"] = old.get("verified_at")
+        self.batches = batches
+        self.local_check()
+
+    def local_check(self) -> None:
+        ok_all = True
+        for b in self.batches:
+            exp = self.expected.get(b["name"])
+            if exp is None:
+                b["local_ok"] = b["count"] > 0
+                if not b["count"]:
+                    b["status"] = "local_error"
+                    b["msg"] = "no files in folder"
+                    ok_all = False
+                continue
+            exp_count, exp_bytes = len(exp), sum(exp.values())
+            if b["count"] != exp_count or b["bytes"] != exp_bytes:
+                b["local_ok"] = False
+                b["status"] = "local_error"
+                b["msg"] = (
+                    f"{b['count']}/{exp_count} files, "
+                    f"{human_bytes(b['bytes'])} vs {human_bytes(exp_bytes)}"
+                )
+                ok_all = False
+            else:
+                b["local_ok"] = True
+                if b["status"] == "local_error":
+                    b["status"] = "pending"
+                    b["msg"] = ""
+        self.local_ok = ok_all and bool(self.batches)
+
+    def total_bytes(self) -> int:
+        return sum(b["bytes"] for b in self.batches)
+
+    def total_clips(self) -> int:
+        return sum(b["count"] for b in self.batches)
+
+    # ------------------------------------------------------------- rclone io
+    def dest_root(self) -> str:
+        return f"{self.cfg['remote']}:{self.cfg['remote_path']}"
+
+    def keep_structure(self) -> bool:
+        return bool(self.cfg.get("keep_structure", False))
+
+    def _lsjson(self, spec: str, recursive: bool = False) -> list:
+        cmd = [
+            self.rclone,
+            "lsjson",
+            spec,
+            "--config",
+            str(RCONF),
+            "--files-only",
+            "--no-mimetype",
+            "--no-modtime",
+            "--fast-list",
+        ]
+        if self.cfg.get("verify_checksums"):
+            cmd.append("--hash")
+        if recursive:
+            cmd.append("-R")
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            raise RcloneError("Drive listing timed out")
+        if res.returncode != 0:
+            combined = (res.stderr or res.stdout).strip()
+            if "directory not found" in combined.lower():
+                return []
+            text = combined.splitlines()
+            raise RcloneError(text[-1] if text else f"rclone exit {res.returncode}")
+        try:
+            return json.loads(res.stdout or "[]")
+        except json.JSONDecodeError:
+            raise RcloneError("unexpected listing output from rclone")
+
+    def remote_index(self):
+        structure = self.keep_structure()
+        items = self._lsjson(self.dest_root(), recursive=structure)
+        index: dict[str, list[int]] = {}
+        hashes: dict[str, list[str]] = {}
+        total_bytes = 0
+        for it in items:
+            try:
+                size = int(it.get("Size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            key = it.get("Path", "") if structure else it.get("Name", "")
+            index.setdefault(key, []).append(size)
+            md5 = ((it.get("Hashes") or {}).get("md5") or "").lower()
+            if md5:
+                hashes.setdefault(key, []).append(md5)
+            total_bytes += size
+        self.remote_hashes = hashes
+        return index, len(items), total_bytes
+
+    def _local_md5(self, path: Path) -> str:
+        digest = hashlib.md5()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _local_hashes_for(self, b: dict) -> dict[str, str]:
+        out = {}
+        for name in b["files"]:
+            try:
+                out[name] = self._local_md5(Path(b["dir"]) / name)
+            except OSError:
+                out[name] = ""
+        return out
+
+    def _check(
+        self,
+        b: dict,
+        index: dict,
+        remote_hashes: dict | None = None,
+        local_hashes: dict | None = None,
+    ) -> dict:
+        missing, wrong, hash_wrong, hash_missing, dups = [], [], [], [], {}
+        present = pbytes = 0
+        remote_hashes = remote_hashes or {}
+        for name, size in b["files"].items():
+            sizes = index.get(name)
+            if not sizes:
+                missing.append(name)
+                continue
+            if size not in sizes:
+                wrong.append(name)
+                continue
+            if local_hashes is not None:
+                want = (local_hashes.get(name) or "").lower()
+                got = [h.lower() for h in remote_hashes.get(name, [])]
+                if not want or not got:
+                    hash_missing.append(name)
+                elif want not in got:
+                    hash_wrong.append(name)
+            present += 1
+            pbytes += size
+            if len(sizes) > 1:
+                dups[name] = len(sizes)
+        ok = (
+            bool(b["files"])
+            and present == len(b["files"])
+            and not wrong
+            and not hash_wrong
+            and not hash_missing
+        )
+        return {
+            "ok": ok,
+            "missing": missing,
+            "wrong": wrong,
+            "hash_wrong": hash_wrong,
+            "hash_missing": hash_missing,
+            "dups": dups,
+            "present": present,
+            "present_bytes": pbytes,
+        }
+
+    def write_report(self, b: dict, statuses: dict[str, str]) -> None:
+        """Append one CSV row per file so the queue leaves a paper trail."""
+        if not self.report_path:
+            return
+        self.report_path.parent.mkdir(parents=True, exist_ok=True)
+        new = not self.report_path.exists()
+        with open(self.report_path, "a", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            if new:
+                writer.writerow(["batch", "file", "bytes", "status", "md5", "verified_at", "drive_folder"])
+            stamp = now_iso()
+            for name, size in b["files"].items():
+                writer.writerow(
+                    [
+                        b["name"],
+                        name,
+                        size,
+                        statuses.get(name, "pending"),
+                        b.get("local_hashes", {}).get(name, ""),
+                        stamp,
+                        self.dest_url,
+                    ]
+                )
+
+    def reconcile(self) -> None:
+        index, count, total = self.remote_index()
+        with self.lock:
+            self.remote_count = count
+            self.remote_bytes = total
+        for b in self.batches:
+            if b["status"] == "uploading" or not b["local_ok"]:
+                continue
+            res = self._check(b, index)
+            with self.lock:
+                b["present"] = res["present"]
+                b["present_bytes"] = res["present_bytes"]
+                b["dups"] = len(res["dups"])
+                if res["ok"]:
+                    if b["status"] != "verified":
+                        b["status"] = "verified"
+                        b["verified_at"] = b.get("verified_at") or now_iso()
+                    b["msg"] = (
+                        f"{len(res['dups'])} duplicate name(s) on Drive" if res["dups"] else ""
+                    )
+                else:
+                    if b["status"] == "verified":
+                        b["status"] = "pending"
+                        b["verified_at"] = None
+                    total = len(b["files"])
+                    bits = []
+                    if res["present"]:
+                        bits.append(f"{res['present']} of {total} files already on Drive")
+                    if res["wrong"]:
+                        bits.append(f"{len(res['wrong'])} size mismatch")
+                    # A batch with nothing on Drive yet is simply queued: no
+                    # scary "missing" wording before the upload even starts.
+                    b["msg"] = " · ".join(bits)
+        self.save_state()
+
+    # ------------------------------------------------------------- uploading
+    def dest_for(self, b: dict) -> str:
+        return self.dest_root()  # flat: files land directly in Videos, never in a batch folder
+
+    def upload_cmd(self, b: dict) -> list[str]:
+        cmd = [
+            self.rclone,
+            "copy",
+            str(b["dir"]),
+            self.dest_for(b),
+            "--config",
+            str(RCONF),
+            "--exclude",
+            "._*",
+            "--exclude",
+            ".DS_Store",
+            "--exclude",
+            "_manifest.csv",
+            "--exclude",
+            "_README_upload.md",
+            "--exclude",
+            "_undo_batches.sh",
+            "--transfers",
+            str(self.cfg["transfers"]),
+            "--checkers",
+            str(self.cfg["checkers"]),
+            "--drive-chunk-size",
+            str(self.cfg["chunk_size"]),
+            "--stats",
+            "2s",
+            "--stats-log-level",
+            "NOTICE",
+            "--use-json-log",
+            "--verbose",
+            "--retries",
+            "5",
+            "--low-level-retries",
+            "20",
+            "--retries-sleep",
+            "5s",
+        ]
+        bwlimit = str(self.cfg.get("bwlimit") or "").strip()
+        if bwlimit:
+            cmd.extend(["--bwlimit", bwlimit])
+        if self.keep_structure():
+            cmd.append("--create-empty-src-dirs")
+        return cmd
+
+    def _stop_proc(self) -> None:
+        """Stop every running rclone process (parallel batches included)."""
+        with self.lock:
+            procs = list(self.procs)
+            if self.proc is not None and self.proc not in procs:
+                procs.append(self.proc)
+        for p in procs:
+            if p.poll() is not None:
+                continue
+            try:
+                p.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                continue
+            try:
+                p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
+
+    def _stop_one(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=15)
+        except ProcessLookupError:
+            pass
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+    def _handle_line(self, line: str, batch: dict | None = None) -> None:
+        line = line.strip()
+        if not line:
+            return
+        obj = None
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            pass
+        if isinstance(obj, dict):
+            level = str(obj.get("level") or "").lower()
+            msg = str(obj.get("msg") or "")
+            if level == "info" and msg.startswith("Copied"):
+                objname = str(obj.get("object") or "")
+                with self.lock:
+                    b = batch or self.current
+                    if b is not None and objname in b.get("files", {}):
+                        b.setdefault("done_files", set()).add(objname)
+                        b.setdefault("active_files", set()).discard(objname)
+                        self.promote_active(b)
+            stats = obj.get("stats")
+            if isinstance(stats, dict):
+                with self.lock:
+                    b = batch or self.current
+                    if b is not None:
+                        b["done"] = int(stats.get("bytes") or 0)
+                        b["speed"] = float(stats.get("speed") or 0.0)
+                        eta = stats.get("eta")
+                        b["eta"] = float(eta) if eta not in (None, "") else None
+            if level in ("error", "fatal", "critical"):
+                err = msg.strip()[:300]
+                with self.lock:
+                    self.last_error = err
+                    b = batch or self.current
+                    if b is not None:
+                        b["last_error"] = err
+                self.log("rclone: " + err)
+            elif level == "notice" and ("error" in msg.lower() or "failed" in msg.lower()):
+                err = msg.strip()[:300]
+                with self.lock:
+                    self.last_error = err
+                    b = batch or self.current
+                    if b is not None:
+                        b["last_error"] = err
+            return
+        self.log(line[:200])
+
+    def promote_active(self, b: dict) -> None:
+        """Mark the next pending files as active; called with self.lock held."""
+        done = b.setdefault("done_files", set())
+        active = b.setdefault("active_files", set())
+        pending = [n for n in sorted(b.get("files", {}))
+                   if n not in done and n not in active]
+        try:
+            limit = max(1, int(self.cfg.get("transfers", 2)))
+        except (TypeError, ValueError):
+            limit = 2
+        for name in pending[: max(0, limit - len(active))]:
+            active.add(name)
+
+    def _upload_once(self, b: dict) -> str:
+        with self.lock:
+            b["status"] = "uploading"
+            b["done"] = 0
+            b["speed"] = 0.0
+            b["eta"] = None
+            b["msg"] = ""
+            b["started_at"] = time.time()
+            b["done_files"] = set()
+            b["active_files"] = set()
+            b["last_error"] = ""
+            self.promote_active(b)
+            self.current = b
+            self.phase = "uploading"
+            self.last_error = ""
+            self.save_state()
+        self.log(f"upload start: {b['name']} ({b['count']} files, {human_bytes(b['bytes'])})")
+
+        try:
+            proc = subprocess.Popen(
+                self.upload_cmd(b),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            with self.lock:
+                b["status"] = "error"
+                b["msg"] = str(exc)
+                self.current = None
+            return "error"
+        with self.lock:
+            self.procs.add(proc)
+            self.proc = proc
+
+        lines: queue.Queue = queue.Queue()
+
+        def pump() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    lines.put(raw)
+            except Exception:
+                pass
+            lines.put(None)
+
+        threading.Thread(target=pump, daemon=True).start()
+
+        rc = None
+        while True:
+            if self.quit:
+                self._stop_one(proc)
+                with self.lock:
+                    self.procs.discard(proc)
+                    if self.current is b:
+                        self.current = None
+                return "quit"
+            if not self.armed:
+                self._stop_one(proc)
+                with self.lock:
+                    self.procs.discard(proc)
+                    b["status"] = "pending"
+                    b["done"] = 0
+                    b["speed"] = 0.0
+                    b["eta"] = None
+                    if self.current is b:
+                        self.current = None
+                    self.phase = "paused"
+                self.log(f"paused during {b['name']}")
+                return "paused"
+            try:
+                line = lines.get(timeout=0.25)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    rc = proc.returncode
+                    break
+                continue
+            if line is None:
+                rc = proc.wait()
+                break
+            self._handle_line(line, b)
+
+        with self.lock:
+            self.procs.discard(proc)
+            if self.proc is proc:
+                self.proc = None
+            if self.current is b:
+                self.current = None
+            b["done"] = 0
+            b["speed"] = 0.0
+            b["eta"] = None
+
+        if rc != 0:
+            with self.lock:
+                b["status"] = "error"
+                b["msg"] = b.get("last_error") or self.last_error or f"rclone exited {rc}"
+            self.log(f"upload failed: {b['name']} — {b['msg']}")
+            return "error"
+
+        with self.lock:
+            b["status"] = "verifying"
+            self.phase = "verifying"
+        checksums = bool(self.cfg.get("verify_checksums"))
+        local_hashes: dict[str, str] = {}
+        if checksums:
+            self.log(f"hashing {b['count']} local files for checksum verify…")
+            local_hashes = self._local_hashes_for(b)
+            b["local_hashes"] = local_hashes
+            self.log("local hashes done; comparing with Drive…")
+        try:
+            with self.remote_lock:
+                index, _, _ = self.remote_index()
+                remote_hashes = dict(self.remote_hashes)
+        except RcloneError as exc:
+            with self.lock:
+                b["status"] = "error"
+                b["msg"] = f"verify failed: {exc}"
+            self.write_report(b, {name: "failed" for name in b["files"]})
+            return "error"
+
+        res = self._check(
+            b,
+            index,
+            remote_hashes=remote_hashes if checksums else None,
+            local_hashes=local_hashes if checksums else None,
+        )
+        with self.lock:
+            b["present"] = res["present"]
+            b["present_bytes"] = res["present_bytes"]
+            b["dups"] = len(res["dups"])
+            if res["ok"]:
+                b["status"] = "verified"
+                b["done_files"] = set(b["files"])
+                b["active_files"] = set()
+                b["verified_at"] = now_iso()
+                b["msg"] = (
+                    f"{len(res['dups'])} duplicate name(s) on Drive" if res["dups"] else ""
+                )
+            else:
+                b["status"] = "error"
+                bits = [
+                    f"{len(res['missing'])} missing",
+                    f"{len(res['wrong'])} size mismatch",
+                ]
+                if res["hash_wrong"]:
+                    bits.append(f"{len(res['hash_wrong'])} checksum mismatch")
+                if res["hash_missing"]:
+                    bits.append(f"{len(res['hash_missing'])} checksum missing")
+                b["msg"] = ", ".join(bits) + " after upload"
+        failed = set(res["missing"]) | set(res["wrong"]) | set(res["hash_wrong"]) | set(res["hash_missing"])
+        statuses = {name: ("failed" if name in failed else "verified") for name in b["files"]}
+        self.write_report(b, statuses)
+        self.save_state()
+        if res["ok"]:
+            with self.public_lock:
+                self.ensure_public_viewer(force=True)
+            self.log(f"verified: {b['name']} ({res['present']}/{len(b['files'])})")
+            return "verified"
+        self.log(f"verify mismatch: {b['name']} — {b['msg']}")
+        return "error"
+
+    def wait_while(self, seconds: float) -> bool:
+        end = time.time() + seconds
+        while time.time() < end and not self.quit:
+            with self.cv:
+                if not self.armed:
+                    return False
+                self.cv.wait(0.2)
+        return not self.quit
+
+    def process_batch(self, b: dict) -> None:
+        while not self.quit:
+            with self.lock:
+                if not self.armed:
+                    return
+                if self.pause_requested:
+                    self.armed = False
+                    self.phase = "paused"
+                    self.status_msg = "paused after the current batch"
+                    self.cv.notify_all()
+                    return
+            result = self._upload_once(b)
+            if result in ("verified", "paused", "quit"):
+                if result == "verified" and (self.manual_single or not self.auto):
+                    with self.lock:
+                        self.armed = False
+                        self.manual_single = False
+                if result == "verified" and self.pause_requested:
+                    with self.lock:
+                        self.armed = False
+                        self.phase = "paused"
+                        self.status_msg = "paused after the current batch"
+                        self.cv.notify_all()
+                        self.log("pause requested — stopped after this batch")
+                return
+            with self.lock:
+                b["retries"] += 1
+                retries = b["retries"]
+                if retries > int(self.cfg.get("max_retries", 6)):
+                    self.armed = False
+                    self.phase = "error"
+                    self.worker_failed = True
+                    self.status_msg = f"giving up on {b['name']}"
+                    self.log(f"giving up on {b['name']} after {retries - 1} retries")
+                    self.cv.notify_all()
+                    return
+                delay = min(15 * (2 ** (retries - 1)), 120)
+            self.log(f"retry {retries} for {b['name']} in {delay}s")
+            if not self.wait_while(delay):
+                return
+
+    def next_batch(self):
+        with self.lock:
+            for b in self.batches:
+                if (
+                    b["status"] == "pending"
+                    and b["local_ok"]
+                    and not b.get("_claimed")
+                ):
+                    b["_claimed"] = True
+                    return b
+        return None
+
+    def _all_verified(self) -> bool:
+        return bool(self.batches) and all(
+            b["status"] == "verified" for b in self.batches
+        )
+
+    def _any_active(self) -> bool:
+        return any(
+            b["status"] in ("uploading", "verifying", "retrying")
+            for b in self.batches
+        )
+
+    def batch_worker_loop(self) -> None:
+        """Claim one batch at a time; N of these loops run in parallel."""
+        while not self.quit:
+            with self.lock:
+                if self.pause_requested and self.armed:
+                    self.armed = False
+                    self.phase = "paused"
+                    self.status_msg = "paused after the current batch"
+                    self.log("pause requested — no new batches will start")
+                    self.cv.notify_all()
+                if not self.armed:
+                    self.cv.wait(0.4)
+                    continue
+            b = self.next_batch()
+            if b is None:
+                with self.cv:
+                    self.cv.wait(0.4)
+                continue
+            try:
+                self.process_batch(b)
+            except Exception as exc:  # a worker must never die silently
+                with self.lock:
+                    b["status"] = "error"
+                    b["msg"] = f"{type(exc).__name__}: {exc}"
+                    self.worker_failed = True
+                    self.armed = False
+                    self.phase = "error"
+                    self.log(f"worker error on {b['name']}: {exc}")
+            finally:
+                with self.lock:
+                    b["_claimed"] = False
+                    if self.pause_requested:
+                        self.armed = False
+                        self.phase = "paused"
+                        self.status_msg = "paused after the current batch"
+                    self.cv.notify_all()
+
+    # --------------------------------------------------------------- startup
+    def startup(self) -> None:
+        root = Path(self.cfg["source_root"])
+        notified = False
+        while not self.quit and not root.is_dir():
+            with self.lock:
+                self.phase = "waiting"
+                self.status_msg = "External SSD not mounted — waiting for it…"
+            if not notified:
+                self.log(f"waiting for source: {root}")
+                notified = True
+            time.sleep(2)
+
+        if self.quit:
+            return
+        with self.lock:
+            self.phase = "scanning"
+            self.status_msg = "Checking local batches…"
+        self.discover()
+        # A run interrupted by a crash/SIGTERM leaves batches in "error"; a
+        # fresh start must retry them, not silently skip them forever.
+        with self.lock:
+            for b in self.batches:
+                if b["status"] == "error" and b.get("local_ok", True):
+                    b["status"] = "pending"
+                    b["retries"] = 0
+                    b["done"] = 0
+                    b["msg"] = ""
+                    b["started_at"] = None
+
+        with self.lock:
+            self.phase = "connecting"
+            self.status_msg = "Checking Google Drive…"
+        self.reconcile()
+        self._resolve_dest_url()
+        with self.lock:
+            self.phase = "ready"
+            self.status_msg = ""
+            self.ready = True
+        self.log(
+            f"ready: {len(self.batches)} batches · {self.total_clips()} files · "
+            f"{human_bytes(self.total_bytes())} · Drive has {self.remote_count} files"
+        )
+        self.write_status_snapshot()
+
+    def _resolve_dest_url(self) -> None:
+        try:
+            path = self.cfg["remote_path"].strip("/")
+            parent, leaf = path.rsplit("/", 1) if "/" in path else ("", path)
+            spec = f"{self.cfg['remote']}:" + (parent if parent else "")
+            cmd = [
+                self.rclone,
+                "lsjson",
+                spec,
+                "--config",
+                str(RCONF),
+                "--dirs-only",
+                "--no-mimetype",
+                "--no-modtime",
+                "--fast-list",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res.returncode != 0:
+                return
+            for entry in json.loads(res.stdout or "[]"):
+                if entry.get("Name") == leaf:
+                    self.dest_id = str(entry.get("ID") or "")
+                    self.dest_url = f"https://drive.google.com/drive/folders/{self.dest_id}"
+                    return
+        except Exception:
+            pass
+
+    def _drive_token(self) -> str:
+        """Refresh an OAuth access token from rclone.conf (personal client)."""
+        cp = configparser.ConfigParser()
+        cp.read(RCONF)
+        conf = cp[self.cfg.get("remote") or "gdrive"]
+        token = json.loads(conf["token"])
+        data = urllib.parse.urlencode(
+            {
+                "client_id": conf["client_id"],
+                "client_secret": conf["client_secret"],
+                "refresh_token": token["refresh_token"],
+                "grant_type": "refresh_token",
+            }
+        ).encode()
+        req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return str(json.load(resp)["access_token"])
+
+    def ensure_public_viewer(self, force: bool = False) -> bool:
+        """Make the destination folder viewable by anyone with the link.
+
+        This is what makes Google Drive generate folder previews for newly
+        uploaded images.  It changes permissions only, never file contents.
+        """
+        if not bool(self.cfg.get("public_viewer", True)):
+            return False
+        if self.public_ensured and not force:
+            return True
+        if not str(self.cfg.get("remote") or "").startswith("gdrive"):
+            return False
+        if not self.dest_id:
+            self._resolve_dest_url()
+        if not self.dest_id:
+            return False
+        try:
+            token = self._drive_token()
+            base = f"https://www.googleapis.com/drive/v3/files/{self.dest_id}"
+            headers = {"Authorization": "Bearer " + token}
+            req = urllib.request.Request(
+                base + "/permissions?supportsAllDrives=true&fields=permissions(id,type,role)",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                perms = json.load(resp).get("permissions", [])
+            for perm in perms:
+                if perm.get("type") == "anyone" and perm.get("role") == "reader":
+                    self.public_ensured = True
+                    return True
+            body = json.dumps(
+                {"type": "anyone", "role": "reader", "allowFileDiscovery": False}
+            ).encode()
+            req = urllib.request.Request(
+                base + "/permissions?supportsAllDrives=true",
+                data=body,
+                headers={**headers, "Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=30).read()
+            self.public_ensured = True
+            self.log("Drive destination is public (anyone with link — viewer)")
+            return True
+        except Exception as exc:
+            self.log(f"could not set public viewer on destination: {exc}")
+            return False
+
+    @staticmethod
+    def _is_auth_error(msg: str) -> bool:
+        low = msg.lower()
+        return any(
+            pat in low
+            for pat in (
+                "invalid_grant",
+                "token expired",
+                "couldn't fetch token",
+                "401 unauthorized",
+                "failed to configure",
+            )
+        )
+
+    # ------------------------------------------------------------------ loop
+    def worker_main(self) -> None:
+        startup_tries = 0
+        max_startup = max(0, int(self.cfg.get("max_retries", 6)))
+        while not self.quit:
+            try:
+                self.startup()
+                break
+            except Exception as exc:  # keep retrying transient errors, fail fast on auth
+                err_text = str(exc)
+                self.log(f"startup error: {err_text}")
+                if self._is_auth_error(err_text):
+                    with self.lock:
+                        self.phase = "error"
+                        self.status_msg = "Google Drive login expired — run Re-auth.command"
+                        self.worker_failed = True
+                        self.armed = False
+                        self.cv.notify_all()
+                    return
+                startup_tries += 1
+                if startup_tries > max_startup:
+                    with self.lock:
+                        self.phase = "error"
+                        self.status_msg = f"startup failed after {max_startup} retries: {err_text}"
+                        self.worker_failed = True
+                        self.armed = False
+                        self.cv.notify_all()
+                    return
+                with self.lock:
+                    self.phase = "retrying"
+                    self.status_msg = f"{type(exc).__name__}: {err_text} — retrying in 15s ({startup_tries}/{max_startup})"
+                if not self.wait_while(15):
+                    return
+
+        if self.quit:
+            return
+        try:
+            count = max(1, min(4, int(self.cfg.get("batch_workers", 1))))
+        except (TypeError, ValueError):
+            count = 1
+        workers = [
+            threading.Thread(target=self.batch_worker_loop, daemon=True,
+                             name=f"batch-worker-{i + 1}")
+            for i in range(count)
+        ]
+        for t in workers:
+            t.start()
+
+        try:
+            while not self.quit:
+                with self.lock:
+                    verify = self.force_verify
+                    self.force_verify = False
+                if verify:
+                    try:
+                        with self.remote_lock:
+                            self.reconcile()
+                        self.log("Drive re-checked")
+                    except Exception as exc:
+                        self.log(f"re-check failed: {exc}")
+                    continue
+
+                with self.lock:
+                    active = self._any_active()
+                    all_verified = self._all_verified()
+                    failed = self.worker_failed or any(
+                        b["status"] in ("error", "local_error") for b in self.batches
+                    )
+                    any_pending = any(
+                        b["status"] == "pending" and b["local_ok"]
+                        for b in self.batches
+                    )
+                if not active and all_verified:
+                    with self.lock:
+                        if self.phase != "done":
+                            self.phase = "done"
+                            self.status_msg = "all batches uploaded and verified"
+                            self.log("ALL DONE — every clip is verified on Drive")
+                            self._celebrate()
+                        self.armed = False
+                        self.cv.notify_all()
+                    break
+                if not active and failed and not any_pending:
+                    with self.lock:
+                        self.phase = "error"
+                        self.status_msg = "some batches need attention"
+                        self.cv.notify_all()
+                    break
+                with self.cv:
+                    self.cv.wait(0.4)
+        finally:
+            if self.quit:
+                self._stop_proc()
+            for t in workers:
+                t.join(timeout=2)
+
+    def _celebrate(self) -> None:
+        try:
+            subprocess.Popen(
+                ["afplay", "/System/Library/Sounds/Glass.aiff"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------- UI shared
+    def overall(self):
+        done = 0
+        speed = 0.0
+        for b in self.batches:
+            if b["status"] == "verified":
+                done += b["bytes"]
+            else:
+                base = int(b.get("present_bytes", 0) or 0)
+                live = int(b.get("done", 0) or 0) if b["status"] == "uploading" else 0
+                done += min(b["bytes"], base + live)
+            if b["status"] == "uploading":
+                speed += float(b.get("speed", 0.0) or 0.0)
+        total = self.total_bytes()
+        eta = None
+        if speed > 0 and total > done:
+            eta = (total - done) / speed
+        return done, total, speed, eta
+
+    def batch_progress(self, b: dict):
+        if b["status"] == "verified":
+            return b["bytes"], 100.0
+        if b["status"] == "uploading":
+            prog = min(b["bytes"], b["present_bytes"] + b["done"])
+            pct = 100.0 * prog / b["bytes"] if b["bytes"] else 0.0
+            return prog, pct
+        return min(b["bytes"], b["present_bytes"]), (
+            100.0 * min(b["bytes"], b["present_bytes"]) / b["bytes"] if b["bytes"] else 0.0
+        )
+
+    # ------------------------------------------------------------------- TUI
+    def handle_key(self, ch: int) -> None:
+        if ch in (-1, curses.KEY_RESIZE):
+            return
+        try:
+            key = chr(ch)
+        except ValueError:
+            return
+        if key == "q":
+            self.quit = True
+            with self.cv:
+                self.cv.notify_all()
+            self.log("quit requested")
+        elif key == " ":
+            with self.cv:
+                if self.armed:
+                    self.armed = False
+                    self.log("paused")
+                else:
+                    self.armed = True
+                    self.manual_single = False
+                    self.log("started")
+                self.cv.notify_all()
+        elif key == "a":
+            with self.lock:
+                self.auto = not self.auto
+                self.log(f"auto-advance {'ON' if self.auto else 'OFF'}")
+        elif key == "n":
+            with self.cv:
+                self.armed = True
+                self.manual_single = True
+                self.log("next batch requested")
+                self.cv.notify_all()
+        elif key == "v":
+            with self.lock:
+                self.force_verify = True
+                self.log("re-check requested")
+            with self.cv:
+                self.cv.notify_all()
+        elif key == "r":
+            with self.cv:
+                for b in self.batches:
+                    if b["status"] == "error":
+                        b["status"] = "pending"
+                        b["retries"] = 0
+                self.armed = True
+                self.phase = "ready"
+                self.log("failed batches reset")
+                self.cv.notify_all()
+        elif key == "o":
+            if self.dest_url:
+                subprocess.Popen(
+                    ["open", self.dest_url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.log("opened Drive folder")
+            else:
+                self.log("Drive folder URL not resolved yet")
+
+    def _attr(self, name: str, bold: bool = False) -> int:
+        if curses is None or not curses.has_colors():
+            return curses.A_BOLD if bold else 0
+        try:
+            pair = curses.color_pair({"green": 1, "yellow": 2, "red": 3, "cyan": 4, "magenta": 5}[name])
+        except Exception:
+            pair = 0
+        return pair | (curses.A_BOLD if bold else 0)
+
+    def phase_label(self) -> str:
+        if self.phase == "done":
+            return "DONE"
+        if self.phase == "error":
+            return "ERROR"
+        if not self.armed and self.phase not in ("starting", "waiting", "connecting", "retrying"):
+            return "PAUSED"
+        return self.phase.upper()
+
+    def draw(self, stdscr) -> None:
+        if curses is None:
+            return
+        h, w = stdscr.getmaxyx()
+        stdscr.erase()
+        compact = h < 26 or w < 96
+
+        def put(y: int, text: str, attr: int = 0) -> None:
+            if 0 <= y < h and w > 2:
+                try:
+                    stdscr.addnstr(y, 0, text, max(0, w - 1), attr)
+                except curses.error:
+                    pass
+
+        def bar(pct: float, width: int) -> str:
+            pct = max(0.0, min(100.0, pct))
+            filled = int(round(width * pct / 100.0))
+            return "█" * filled + "░" * (width - filled)
+
+        done, total, speed, eta = self.overall()
+        local_counts = sum(1 for b in self.batches if b["local_ok"])
+        title = " MANTAI HALLOWEEN 2026  →  GOOGLE DRIVE "
+        put(0, title, self._attr("cyan", True))
+
+        y = 1
+        if not compact:
+            put(
+                y,
+                f" Drive : {self.cfg['remote_path']}   (flat — files go straight into this folder)",
+                self._attr("cyan"),
+            )
+            y += 1
+        put(
+            y,
+            f" Local : {local_counts}/{len(self.batches)} batches · {self.total_clips():,} files · "
+            f"{human_bytes(self.total_bytes())}    Drive now: {self.remote_count:,} files · "
+            f"{human_bytes(self.remote_bytes)}",
+            self._attr("green") if self.local_ok else self._attr("red"),
+        )
+        y += 1
+        put(
+            y,
+            f" State : {self.phase_label():<8}  auto-advance: {'ON' if self.auto else 'OFF'}   "
+            f"transfers: {self.cfg['transfers']}   "
+            f"{self.status_msg}",
+            self._attr("green") if self.phase == "done" else self._attr("yellow"),
+        )
+        y += 2
+
+        header = "   #  BATCH                        CLIPS       SIZE  STATUS        PROGRESS"
+        put(y, header, self._attr("cyan", True))
+        y += 1
+        for b in self.batches:
+            prog, pct = self.batch_progress(b)
+            status = b["status"]
+            if status == "verified":
+                st, attr = "uploaded ✓", self._attr("green")
+            elif status == "uploading":
+                st, attr = "uploading ↑", self._attr("cyan")
+            elif status == "verifying":
+                st, attr = "checking …", self._attr("magenta")
+            elif status == "error":
+                st, attr = "error ✗", self._attr("red")
+            elif status == "local_error":
+                st, attr = "local mismatch", self._attr("red")
+            elif status == "pending":
+                st, attr = ("paused" if not self.armed else "queued"), self._attr("yellow")
+            else:
+                st, attr = status, 0
+
+            if status in ("uploading", "verifying"):
+                tail = (
+                    f"{pct:3.0f}% {human_bytes(prog)}/{human_bytes(b['bytes'])} "
+                    f"{human_speed(b['speed'])} ETA {human_eta(b['eta'])}"
+                )
+            elif status == "verified":
+                tail = f"{b['count']} files ok" + (
+                    f" · {b['dups']} dup" if b.get("dups") else ""
+                )
+            elif status == "local_error":
+                tail = b["msg"]
+            elif status == "error":
+                tail = b["msg"][:42]
+            else:
+                tail = f"{b['count']} files" + (
+                    f" · {b['present']} on Drive" if b.get("present") else ""
+                )
+
+            row = (
+                f"  {b['idx']:02d}  {b['name'][:27]:<27} {b['count']:>5}  "
+                f"{human_bytes(b['bytes']):>9}  {st:<13} {tail}"
+            )
+            put(y, row, attr)
+            y += 1
+            if y >= h - 5:
+                break
+
+        y += 1
+        bar_w = max(12, min(38, w - 62))
+        line = (
+            f"  OVERALL  {bar(100.0 * done / total if total else 0, bar_w)}  "
+            f"{sum(1 for b in self.batches if b['status'] == 'verified')}/{len(self.batches)} batches  "
+            f"{human_bytes(done)} / {human_bytes(total)}  {human_speed(speed)}  ETA {human_eta(eta)}"
+        )
+        put(y, line, self._attr("cyan", True))
+        y += 1
+
+        logs = list(self.logs)
+        for msg in logs[-(2 if compact else 3):]:
+            put(y, "  " + msg, self._attr("yellow"))
+            y += 1
+
+        if not compact:
+            y = max(y, h - 3)
+        else:
+            y = max(y, h - 2)
+        keyline = (
+            "  [space] start/pause   [a] auto   [n] next   [v] re-check   "
+            "[r] retry failed   [o] open Drive   [q] quit"
+        )
+        put(h - 2, keyline, self._attr("cyan"))
+        if self.phase == "done":
+            put(
+                h - 1,
+                f"  ✓ all {self.total_clips():,} files ({human_bytes(self.total_bytes())}) verified on Drive",
+                self._attr("green", True),
+            )
+        else:
+            put(h - 1, "", 0)
+        try:
+            stdscr.refresh()
+        except curses.error:
+            pass
+
+    def run_tui(self) -> int:
+        if curses is None:
+            return self.run_headless()
+        self.worker = threading.Thread(target=self.worker_main, daemon=True)
+        self.worker.start()
+
+        def loop(stdscr) -> None:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            stdscr.nodelay(True)
+            stdscr.timeout(150)
+            try:
+                curses.start_color()
+                curses.use_default_colors()
+                curses.init_pair(1, curses.COLOR_GREEN, -1)
+                curses.init_pair(2, curses.COLOR_YELLOW, -1)
+                curses.init_pair(3, curses.COLOR_RED, -1)
+                curses.init_pair(4, curses.COLOR_CYAN, -1)
+                curses.init_pair(5, curses.COLOR_MAGENTA, -1)
+            except curses.error:
+                pass
+            while not self.quit:
+                ch = stdscr.getch()
+                if ch != -1:
+                    self.handle_key(ch)
+                self.draw(stdscr)
+            try:
+                curses.curs_set(1)
+            except curses.error:
+                pass
+
+        try:
+            curses.wrapper(loop)
+        except KeyboardInterrupt:
+            self.quit = True
+        finally:
+            self.shutdown()
+        return 0
+
+    def shutdown(self) -> None:
+        self.quit = True
+        with self.cv:
+            self.cv.notify_all()
+        self._stop_proc()
+        self.save_state()
+        self.write_status_snapshot()
+
+    # -------------------------------------------------------------- snapshot
+    def _file_rows(self, b: dict) -> list[dict]:
+        done = b.get("done_files", set())
+        active = b.get("active_files", set()) if b.get("status") == "uploading" else set()
+        rows = []
+        for name in sorted(b.get("files", {})):
+            if b.get("status") == "verified" or name in done:
+                st = "done"
+            elif name in active:
+                st = "uploading"
+            else:
+                st = "pending"
+            rows.append({"name": name, "bytes": b["files"][name], "status": st})
+        return rows
+
+    def status_snapshot(self) -> dict:
+        with self.lock:
+            batches = []
+            for b in self.batches:
+                batches.append(
+                    {
+                        "idx": b["idx"],
+                        "name": b["name"],
+                        "dir": str(b["dir"]),
+                        "count": b["count"],
+                        "bytes": b["bytes"],
+                        "status": b["status"],
+                        "done": b.get("done", 0),
+                        "speed": b.get("speed", 0.0),
+                        "eta": b.get("eta"),
+                        "present": b.get("present", 0),
+                        "msg": b.get("msg", ""),
+                        "files": self._file_rows(b),
+                    }
+                )
+            done, _, speed, _ = self.overall()
+            return {
+                "updated": now_iso(),
+                "phase": self.phase,
+                "phase_label": self.phase_label(),
+                "status_msg": self.status_msg,
+                "source_root": self.cfg.get("source_root", ""),
+                "remote": self.dest_root(),
+                "overall": {
+                    "files": self.total_clips(),
+                    "bytes": self.total_bytes(),
+                    "done": done,
+                    "speed": speed,
+                },
+                "batches": batches,
+            }
+
+    def write_status_snapshot(self) -> None:
+        if not self.status_path:
+            return
+        try:
+            self.status_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.status_path.with_suffix(self.status_path.suffix + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.status_snapshot(), fh)
+            os.replace(tmp, self.status_path)
+        except OSError:
+            pass
+
+    # -------------------------------------------------------------- headless
+    def run_headless(self) -> int:
+        self.worker = threading.Thread(target=self.worker_main, daemon=True)
+        self.worker.start()
+        last = 0.0
+        last_snap = 0.0
+        try:
+            while not self.quit:
+                time.sleep(0.5)
+                if time.time() - last_snap >= 1:
+                    last_snap = time.time()
+                    self.write_status_snapshot()
+                with self.lock:
+                    terminal = self.phase in ("done", "error") and not self._any_active()
+                    term_phase = self.phase
+                    term_msg = self.status_msg
+                    bad_batches = [
+                        (b["name"], b.get("msg") or b["status"])
+                        for b in self.batches
+                        if b["status"] in ("error", "local_error")
+                    ]
+                if terminal:
+                    if term_phase == "error":
+                        if term_msg:
+                            print(f"[{time.strftime('%H:%M:%S')}] ERROR     {term_msg}", flush=True)
+                        for bname, bmsg in bad_batches:
+                            print(f"[{time.strftime('%H:%M:%S')}] ERROR     {bname}: {bmsg}", flush=True)
+                    break
+                if time.time() - last < 5:
+                    continue
+                last = time.time()
+                done, total, speed, eta = self.overall()
+                with self.lock:
+                    active = [b["name"] for b in self.batches
+                              if b["status"] in ("uploading", "verifying")]
+                    detail = ", ".join(active)[:60]
+                    if not detail and self.status_msg:
+                        detail = self.status_msg[:120]
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] {self.phase_label():<9} "
+                        f"{done / 1e9:6.2f}/{total / 1e9:6.2f} GB "
+                        f"{human_speed(speed):>10} ETA {human_eta(eta):<7} "
+                        f"{detail}",
+                        flush=True,
+                    )
+        except KeyboardInterrupt:
+            self.log("interrupted")
+        finally:
+            self.shutdown()
+        return 0 if self._all_verified() else 1
+
+    # ----------------------------------------------------------------- verify
+    def run_verify(self) -> int:
+        print("Scanning local batches…")
+        self.discover()
+        print(f"  {len(self.batches)} batches · {self.total_clips():,} files · "
+              f"{human_bytes(self.total_bytes())}")
+        bad = [b for b in self.batches if not b["local_ok"]]
+        for b in bad:
+            print(f"  LOCAL MISMATCH  {b['name']}: {b['msg']}")
+        if bad:
+            print("  fix the local folders before uploading")
+            return 2
+
+        print("Listing Google Drive target…")
+        try:
+            self.reconcile()
+        except RcloneError as exc:
+            print(f"  cannot reach Drive: {exc}")
+            return 2
+
+        print(f"\n  target: {self.dest_root()}")
+        print(f"  Drive folder now holds {self.remote_count:,} files · "
+              f"{human_bytes(self.remote_bytes)}\n")
+        print(f"  {'#':>2}  {'batch':<28} {'files':>5} {'size':>10}  {'on drive':>8}  status")
+        ok = 0
+        for b in self.batches:
+            st = "verified" if b["status"] == "verified" else (b["msg"] or "pending")
+            if b["status"] == "verified":
+                ok += 1
+            print(f"  {b['idx']:02d}  {b['name']:<28} {b['count']:>5} "
+                  f"{human_bytes(b['bytes']):>10}  {b['present']:>8}  {st}")
+        print(f"\n  verified {ok}/{len(self.batches)} batches · "
+              f"{human_bytes(sum(b['bytes'] for b in self.batches if b['status'] == 'verified'))} "
+              f"of {human_bytes(self.total_bytes())} on Drive")
+        missing = [b["name"] for b in self.batches if b["status"] != "verified"]
+        if missing:
+            print("  still to upload: " + ", ".join(missing))
+        return 0 if not missing else 1
+
+
+def resolve_config(args) -> tuple[dict, Path]:
+    path = Path(args.config).expanduser().resolve()
+    cfg = load_config(path)
+    if "source_root" not in cfg:
+        raise SystemExit(f"bad config: {path}")
+    return cfg, path
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Mantai Halloween 2026 → Google Drive uploader")
+    parser.add_argument("--config", default=str(CONFIG_PATH))
+    parser.add_argument("--headless", action="store_true", help="no TUI, plain progress log")
+    parser.add_argument("--verify", action="store_true", help="check only, upload nothing")
+    parser.add_argument("--reset", action="store_true", help="forget the saved upload ledger")
+    parser.add_argument("--start", action="store_true", help="start uploading immediately (GUI/headless)")
+    parser.add_argument("--transfers", type=int, default=None, help="simultaneous file uploads (1-10)")
+    parser.add_argument("--batch-workers", type=int, default=None,
+                        help="upload N batches in parallel (1-4; default from config)")
+    parser.add_argument("--bwlimit", default=None, help='bandwidth cap, e.g. "20M" (empty = unlimited)')
+    parser.add_argument("--report", default=None, help="directory for the per-file upload report CSV")
+    parser.add_argument("--schedule", default=None, help="start at HH:MM (today or tomorrow)")
+    parser.add_argument("--checksums", action="store_true", help="verify MD5 checksums, not just size")
+    parser.add_argument("--clean-logs", action="store_true", help="delete upload.log and report CSVs")
+    parser.add_argument("--status", default=None, help="write a JSON status snapshot for the GUI")
+    parser.add_argument(
+        "--public-viewer",
+        dest="public_viewer",
+        action="store_true",
+        default=None,
+        help="make the destination folder viewable by anyone with the link (default)",
+    )
+    parser.add_argument(
+        "--no-public-viewer",
+        dest="public_viewer",
+        action="store_false",
+        help="keep the destination folder private",
+    )
+    args = parser.parse_args(argv)
+
+    cfg, cfg_path = resolve_config(args)
+    cfg = apply_cli_overrides(cfg, args)
+    if args.reset:
+        try:
+            STATE_PATH.unlink()
+            print(f"removed {STATE_PATH}")
+        except FileNotFoundError:
+            print("no saved state")
+        return 0
+
+    if args.clean_logs:
+        removed = clean_logs(LOG_PATH, BASE / "reports")
+        print(f"removed {removed} log/report file(s); resume ledger untouched")
+        return 0
+
+    if not RCONF.exists():
+        print(
+            "rclone.conf is missing.\n"
+            "Run ./Re-auth.command (or: ./bin/rclone config reconnect gdrive: "
+            f'--config "{RCONF}") and try again.'
+        )
+        return 2
+
+    app = App(cfg, cfg_path)
+    if args.verify:
+        return app.run_verify()
+    def _sig(_signum, _frame):
+        app.quit = True
+        with app.cv:
+            app.cv.notify_all()
+        app._stop_proc()
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+
+    def _pause(_signum, _frame):
+        app.pause_requested = True
+        with app.cv:
+            app.cv.notify_all()
+        app.log("pause requested — will stop after the current batch")
+
+    def _resume(_signum, _frame):
+        app.pause_requested = False
+        with app.lock:
+            app.armed = True
+            if app.phase == "paused":
+                app.phase = "ready"
+                app.status_msg = ""
+        with app.cv:
+            app.cv.notify_all()
+        app.log("resuming")
+
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _pause)
+        signal.signal(signal.SIGUSR2, _resume)
+
+    if cfg.get("schedule_at"):
+        when = next_run_time(str(cfg["schedule_at"]))
+        print(f"Waiting until {when:%Y-%m-%d %H:%M} before starting…", flush=True)
+        while datetime.now() < when:
+            time.sleep(10)
+
+    return app.run_tui() if not args.headless else app.run_headless()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

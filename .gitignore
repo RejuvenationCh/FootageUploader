@@ -1,0 +1,26 @@
+# Secrets & OAuth credentials (NEVER commit)
+rclone.conf
+
+# Binaries & build artifacts
+bin/
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime state, local paths & logs
+config.json
+state.json
+gui_state.json
+gui_status.json
+wizard_state.json
+plan-preview.json
+upload.log
+reports/
+
+# macOS junk
+.DS_Store
+._*
+
+# Graphify temp & cache files
+graphify-out/.graphify_*
+graphify-out/cache/
