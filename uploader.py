@@ -133,6 +133,31 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def friendly_error(raw: str) -> str:
+    """Turn raw rclone/Drive error text into a plain-English message + next step."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if any(p in low for p in ("invalid_grant", "token expired", "couldn't fetch token", "401 unauthorized")):
+        return "Google Drive login expired — click Account → Re-auth"
+    if any(p in low for p in ("storagequotaexceeded", "not enough google drive space")):
+        return "Google Drive storage is full — free up space on Drive"
+    if any(p in low for p in ("userratelimitexceeded", "ratelimitexceeded", "429 too many")):
+        return "Google Drive rate limit reached — retrying automatically"
+    if any(p in low for p in ("x509:", "tls:", "handshake failure", "certificate")):
+        return "Wi-Fi router or captive portal intercepted HTTPS — check/reconnect Wi-Fi"
+    if any(p in low for p in ("no such host", "network is unreachable", "connection reset", "i/o timeout", "eof")):
+        return "Internet connection dropped — check Wi-Fi (retrying automatically)"
+    if any(p in low for p in ("403 forbidden", "insufficient permissions", "permission denied", "cannot write")):
+        return "No write permission on this Drive folder — ask the folder owner for Editor access"
+    if "directory not found" in low or "file not found" in low:
+        return "Target folder or file not found — check the source and Drive path"
+    # Strip leading rclone timestamp + severity prefix so the real reason is front and center
+    cleaned = re.sub(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(?:CRITICAL|ERROR|NOTICE|INFO):\s*", "", text)
+    return cleaned[:220]
+
+
 def human_speed(n) -> str:
     if not n:
         return "—"
@@ -1070,8 +1095,10 @@ class App:
 
         if rc != 0:
             with self.lock:
+                raw_err = b.get("last_error") or self.last_error or f"rclone exited {rc}"
                 b["status"] = "error"
-                b["msg"] = b.get("last_error") or self.last_error or f"rclone exited {rc}"
+                b["msg"] = friendly_error(raw_err)
+                self.status_msg = b["msg"]
             self.log(f"upload failed: {b['name']} — {b['msg']}")
             return "error"
 
@@ -1527,14 +1554,14 @@ class App:
                 if startup_tries > max_startup:
                     with self.lock:
                         self.phase = "error"
-                        self.status_msg = f"startup failed after {max_startup} retries: {err_text}"
+                        self.status_msg = f"Failed after {max_startup} retries: {friendly_error(err_text)}"
                         self.worker_failed = True
                         self.armed = False
                         self.cv.notify_all()
                     return
                 with self.lock:
                     self.phase = "retrying"
-                    self.status_msg = f"{type(exc).__name__}: {err_text} — retrying in 15s ({startup_tries}/{max_startup})"
+                    self.status_msg = f"{friendly_error(err_text)} — retrying in 15s ({startup_tries}/{max_startup})"
                 if not self.wait_while(15):
                     return
 

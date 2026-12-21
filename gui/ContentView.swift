@@ -104,6 +104,16 @@ struct ContentView: View {
         runner.running || !runner.batchRows.isEmpty || runner.phase == "done" || runner.phase == "error"
     }
 
+    private var currentErrorBanner: String? {
+        if let bad = runner.batchRows.first(where: { ($0.status == "error" || $0.status == "local_error") && !$0.msg.isEmpty }) {
+            return bad.msg
+        }
+        if runner.phase == "error" || runner.phase == "retrying" {
+            return runner.status.isEmpty ? "Upload encountered an error — see Log" : runner.status
+        }
+        return nil
+    }
+
     private var activeAdvancedBadges: [String] {
         var tags: [String] = []
         if !bwlimit.trimmingCharacters(in: .whitespaces).isEmpty { tags.append("BW \(bwlimit)") }
@@ -801,6 +811,20 @@ struct ContentView: View {
                 }
                 .padding(10)
                 .background(Color.green.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else if let errText = currentErrorBanner {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.title3)
+                    Text(errText)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("View Log") { activeTab = "log" }
+                        .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             HStack(spacing: 12) {

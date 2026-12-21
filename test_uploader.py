@@ -806,6 +806,16 @@ class TestV2Features(UploaderTestBase):
         self.assertEqual(tok, "cached-tok")
         mock_open.assert_not_called()
 
+    def test_friendly_error_translates_common_drive_and_network_errors(self):
+        self.assertIn("Wi-Fi", uploader.friendly_error("dial tcp: lookup www.googleapis.com: no such host"))
+        self.assertIn("login expired", uploader.friendly_error("oauth2: invalid_grant"))
+        self.assertIn("storage is full", uploader.friendly_error("googleapi: Error 403: storageQuotaExceeded"))
+        self.assertIn("Editor access", uploader.friendly_error("403 Forbidden: insufficient permissions"))
+        self.assertEqual(
+            uploader.friendly_error("2026/12/21 17:55:04 CRITICAL: custom failure"),
+            "custom failure",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
