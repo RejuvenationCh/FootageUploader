@@ -629,6 +629,7 @@ class TestV2Features(UploaderTestBase):
         cmd = app.upload_cmd(app.batches[0])
         self.assertIn("--files-from", cmd)
         self.assertEqual(cmd[cmd.index("--files-from") + 1], str(lst))
+        self.assertNotIn("--exclude", cmd)
 
     def test_smart_no_traverse_for_small_batch_on_large_remote(self):
         self.make_batch("Batch 01 - 1.0GB", [100, 200])

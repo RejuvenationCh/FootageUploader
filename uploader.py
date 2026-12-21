@@ -764,16 +764,6 @@ class App:
             "--config",
             str(RCONF),
             *self._rclone_drive_args(),
-            "--exclude",
-            "._*",
-            "--exclude",
-            ".DS_Store",
-            "--exclude",
-            "_manifest.csv",
-            "--exclude",
-            "_README_upload.md",
-            "--exclude",
-            "_undo_batches.sh",
             "--transfers",
             str(self.cfg["transfers"]),
             "--checkers",
@@ -801,10 +791,15 @@ class App:
             "5s",
         ]
         if list_file:
+            # rclone forbids combining --files-from with --exclude filters; the list
+            # already contains only the vetted files to upload.
             cmd.extend(["--files-from", list_file])
-        if self.cfg.get("skip_junk"):
-            for pat in JUNK_EXCLUDES:
+        else:
+            for pat in ("._*", ".DS_Store", "_manifest.csv", "_README_upload.md", "_undo_batches.sh"):
                 cmd.extend(["--exclude", pat])
+            if self.cfg.get("skip_junk"):
+                for pat in JUNK_EXCLUDES:
+                    cmd.extend(["--exclude", pat])
         bwlimit = str(self.cfg.get("bwlimit") or "").strip()
         if bwlimit:
             cmd.extend(["--bwlimit", bwlimit])
@@ -920,6 +915,13 @@ class App:
                     if b is not None:
                         b["last_error"] = err
             return
+        if "CRITICAL:" in line or "ERROR:" in line or "Failed " in line:
+            err = line[:300]
+            with self.lock:
+                self.last_error = err
+                b = batch or self.current
+                if b is not None:
+                    b["last_error"] = err
         self.log(line[:200])
 
     def promote_active(self, b: dict) -> None:
