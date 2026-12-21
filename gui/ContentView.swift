@@ -32,6 +32,7 @@ struct ContentView: View {
     @State private var pinnedDestinations: [String]
     @State private var recentDestinations: [String]
     @State private var resolvingLink = false
+    @State private var resolvedDestForURL = ""
     @State private var transfers: Int
     @State private var selectedBatchID: Int?
     @State private var bwlimit: String
@@ -170,6 +171,8 @@ struct ContentView: View {
         .onChange(of: destination) { val in
             if val.contains("drive.google.com/") && !resolvingLink {
                 resolvePastedDriveURL(val)
+            } else if val != resolvedDestForURL && !runner.running {
+                runner.destURL = ""
             }
             persist()
         }
@@ -588,11 +591,19 @@ struct ContentView: View {
                 let name = obj["name"] as? String ?? ""
                 let shared = obj["shared"] as? Bool ?? false
                 if !shared && !path.isEmpty {
-                    destination = "\(curRemote):\(path)"
+                    let resolved = "\(curRemote):\(path)"
+                    resolvedDestForURL = resolved
+                    destination = resolved
+                    if !fid.isEmpty {
+                        runner.destURL = "https://drive.google.com/drive/folders/\(fid)"
+                    }
                     rememberRecentDestination(destination)
                     runner.status = "Resolved Drive link → \(path)"
                 } else if !fid.isEmpty {
-                    destination = "\(curRemote):id:\(fid)"
+                    let resolved = "\(curRemote):id:\(fid)"
+                    resolvedDestForURL = resolved
+                    destination = resolved
+                    runner.destURL = "https://drive.google.com/drive/folders/\(fid)"
                     rememberRecentDestination(destination)
                     runner.status = "Resolved shared Drive folder: \(name)"
                 }
