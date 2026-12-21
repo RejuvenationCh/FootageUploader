@@ -789,6 +789,7 @@ class TestV2Features(UploaderTestBase):
         self.assertEqual(cmd[cmd.index("--drive-upload-cutoff") + 1], "16M")
 
     def test_oauth_token_cache_avoids_redundant_refresh(self):
+        import time
         import drive_io
         from unittest.mock import patch
 
