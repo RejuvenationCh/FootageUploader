@@ -24,3 +24,9 @@ chmod +x "$APP/Contents/MacOS/Footage Uploader"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist" >/dev/null
 /usr/bin/codesign --force --deep --sign - "$APP" >/dev/null
 echo "Built: $APP"
+
+if [ -d "/Applications/Footage Uploader.app" ]; then
+  rm -rf "/Applications/Footage Uploader.app"
+  cp -R "$APP" "/Applications/Footage Uploader.app"
+  echo "Updated: /Applications/Footage Uploader.app"
+fi
