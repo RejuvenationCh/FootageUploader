@@ -758,6 +758,28 @@ class TestV2Features(UploaderTestBase):
         self.assertEqual(done, total)
         self.assertEqual(done, 3000)
 
+    def test_extract_drive_folder_id_and_root_id_cmd(self):
+        self.assertEqual(
+            uploader.extract_drive_folder_id("https://drive.google.com/drive/folders/10hxlZNclVxqkfxpQ3M46KOVu3y_GP1IV?usp=sharing"),
+            "10hxlZNclVxqkfxpQ3M46KOVu3y_GP1IV",
+        )
+        self.assertEqual(
+            uploader.extract_drive_folder_id("https://drive.google.com/drive/u/0/folders/1m735eRaMR27tTT4jFQJc-0C2-CwbtR7K"),
+            "1m735eRaMR27tTT4jFQJc-0C2-CwbtR7K",
+        )
+        self.assertEqual(
+            uploader.extract_drive_folder_id("id:10hxlZNclVxqkfxpQ3M46KOVu3y_GP1IV"),
+            "10hxlZNclVxqkfxpQ3M46KOVu3y_GP1IV",
+        )
+        self.make_batch("Batch 01 - 1.0GB", [100])
+        self.cfg["remote_path"] = "id:10hxlZNclVxqkfxpQ3M46KOVu3y_GP1IV"
+        app = self.app()
+        app.discover()
+        cmd = app.upload_cmd(app.batches[0])
+        self.assertIn("--drive-root-folder-id", cmd)
+        self.assertEqual(cmd[cmd.index("--drive-root-folder-id") + 1], "10hxlZNclVxqkfxpQ3M46KOVu3y_GP1IV")
+        self.assertEqual(app.dest_root(), "gdrive:")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

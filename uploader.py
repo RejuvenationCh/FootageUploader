@@ -94,6 +94,17 @@ DEFAULT_CONFIG = {
 }
 
 
+DRIVE_FOLDER_URL_RE = re.compile(
+    r"(?:drive\.google\.com/(?:drive/(?:u/\d+/)?folders/|open\?id=)|^id:)([A-Za-z0-9_-]{10,})"
+)
+
+
+def extract_drive_folder_id(raw: str) -> str | None:
+    """Extract a Google Drive folder ID from a Drive URL or 'id:<ID>' spec."""
+    m = DRIVE_FOLDER_URL_RE.search((raw or "").strip())
+    return m.group(1) if m else None
+
+
 def list_remotes(rconf: Path = RCONF) -> list[str]:
     """Return all configured remote names from rclone.conf."""
     cp = configparser.ConfigParser()
@@ -622,8 +633,20 @@ class App:
         return sum(b["count"] for b in self.batches)
 
     # ------------------------------------------------------------- rclone io
+    def _root_folder_id(self) -> str:
+        rp = str(self.cfg.get("remote_path") or "").strip()
+        if rp.startswith("id:"):
+            return rp[3:].strip("/")
+        return ""
+
     def dest_root(self) -> str:
+        if self._root_folder_id():
+            return f"{self.cfg['remote']}:"
         return f"{self.cfg['remote']}:{self.cfg['remote_path']}"
+
+    def _rclone_drive_args(self) -> list[str]:
+        fid = self._root_folder_id()
+        return ["--drive-root-folder-id", fid] if fid else []
 
     def keep_structure(self) -> bool:
         return bool(self.cfg.get("keep_structure", False))
@@ -635,6 +658,7 @@ class App:
             spec,
             "--config",
             str(RCONF),
+            *self._rclone_drive_args(),
             "--files-only",
             "--no-mimetype",
             "--no-modtime",
@@ -818,6 +842,7 @@ class App:
             self.dest_for(b),
             "--config",
             str(RCONF),
+            *self._rclone_drive_args(),
             "--exclude",
             "._*",
             "--exclude",
@@ -1356,6 +1381,11 @@ class App:
         self.write_status_snapshot()
 
     def _resolve_dest_url(self) -> None:
+        fid = self._root_folder_id()
+        if fid:
+            self.dest_id = fid
+            self.dest_url = f"https://drive.google.com/drive/folders/{fid}"
+            return
         try:
             path = self.cfg["remote_path"].strip("/")
             parent, leaf = path.rsplit("/", 1) if "/" in path else ("", path)
@@ -1399,6 +1429,85 @@ class App:
         req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data)
         with urllib.request.urlopen(req, timeout=30) as resp:
             return str(json.load(resp)["access_token"])
+
+    def _drive_api_get(self, path_and_query: str, token: str) -> dict:
+        req = urllib.request.Request(
+            f"https://www.googleapis.com/drive/v3/{path_and_query}",
+            headers={"Authorization": "Bearer " + token},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.load(resp)
+
+    def resolve_folder_id(self, folder_id: str, token: str | None = None, cache: dict | None = None) -> dict:
+        """Resolve a Drive folder ID to its My Drive path (or mark shared if outside My Drive)."""
+        tok = token or self._drive_token()
+        meta_cache = cache if cache is not None else {}
+
+        def fetch(fid: str) -> dict:
+            if fid not in meta_cache:
+                meta_cache[fid] = self._drive_api_get(
+                    f"files/{urllib.parse.quote(fid)}?fields=id,name,parents,mimeType&supportsAllDrives=true",
+                    tok,
+                )
+            return meta_cache[fid]
+
+        root_id = meta_cache.get("__root__")
+        if not root_id:
+            root_id = self._drive_api_get("files/root?fields=id", tok).get("id", "")
+            meta_cache["__root__"] = root_id
+
+        parts: list[str] = []
+        cur = folder_id
+        seen: set[str] = set()
+        shared = False
+        leaf_name = ""
+        while cur and cur != root_id and cur not in seen:
+            seen.add(cur)
+            info = fetch(cur)
+            name = str(info.get("name") or "")
+            if not leaf_name:
+                leaf_name = name
+            parts.append(name)
+            parents = info.get("parents") or []
+            if not parents:
+                shared = True
+                break
+            cur = str(parents[0])
+        parts.reverse()
+        path = "" if shared else "/".join(parts)
+        return {"id": folder_id, "name": leaf_name, "path": path, "shared": shared}
+
+    def search_drive_folders(self, query: str, limit: int = 25) -> list[dict]:
+        """Search all Google Drive folders matching query and return resolved paths."""
+        q_clean = (query or "").strip().replace("\\", "\\\\").replace("'", "\\'")
+        if not q_clean:
+            return []
+        tok = self._drive_token()
+        raw_q = f"mimeType='application/vnd.google-apps.folder' and trashed=false and name contains '{q_clean}'"
+        params = urllib.parse.urlencode(
+            {
+                "q": raw_q,
+                "fields": "files(id,name,parents)",
+                "pageSize": str(max(1, min(50, limit))),
+                "orderBy": "modifiedTime desc",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+        )
+        data = self._drive_api_get(f"files?{params}", tok)
+        cache: dict = {}
+        results: list[dict] = []
+        for item in data.get("files") or []:
+            fid = str(item.get("id") or "")
+            if not fid:
+                continue
+            cache[fid] = item
+            try:
+                res = self.resolve_folder_id(fid, token=tok, cache=cache)
+                results.append(res)
+            except Exception:
+                results.append({"id": fid, "name": str(item.get("name") or ""), "path": "", "shared": True})
+        return results
 
     def ensure_public_viewer(self, force: bool = False) -> bool:
         """Make the destination folder viewable by anyone with the link.
@@ -2255,6 +2364,8 @@ def main(argv=None) -> int:
     parser.add_argument("--needed-bytes", type=int, default=0, help="required bytes for --preflight quota check")
     parser.add_argument("--dedupe", action="store_true", help="dry-run preview of Drive duplicate cleanup")
     parser.add_argument("--dedupe-apply", action="store_true", help="deduplicate Drive destination (keep newest)")
+    parser.add_argument("--resolve-url", default=None, help="resolve a Google Drive folder URL or ID to JSON path")
+    parser.add_argument("--search-folders", default=None, help="search Google Drive folders by name (outputs JSON)")
     parser.add_argument("--watch", type=int, nargs="?", const=30, default=None,
                         help="watch source folder and auto-upload new files every N seconds (default 30)")
     parser.add_argument(
@@ -2296,6 +2407,21 @@ def main(argv=None) -> int:
         return 2
 
     app = App(cfg, cfg_path)
+    if args.resolve_url:
+        fid = extract_drive_folder_id(args.resolve_url) or args.resolve_url.strip()
+        try:
+            print(json.dumps(app.resolve_folder_id(fid), ensure_ascii=False), flush=True)
+            return 0
+        except Exception as exc:
+            print(json.dumps({"error": str(exc)}), flush=True)
+            return 2
+    if args.search_folders is not None:
+        try:
+            print(json.dumps(app.search_drive_folders(args.search_folders), ensure_ascii=False), flush=True)
+            return 0
+        except Exception as exc:
+            print(json.dumps({"error": str(exc)}), flush=True)
+            return 2
     if args.preflight:
         ok, msg, _ = preflight_drive(
             app.rclone, RCONF, str(cfg.get("remote") or "gdrive"), needed_bytes=int(args.needed_bytes or 0)

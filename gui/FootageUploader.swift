@@ -143,6 +143,8 @@ struct SavedGUI {
     var remote: String = "gdrive"
     var batchMode: String = "size"
     var batchCount: Int = 4
+    var pinnedDestinations: [String] = []
+    var recentDestinations: [String] = []
 }
 
 func loadGUISettings() -> SavedGUI {
@@ -183,6 +185,8 @@ func loadGUISettings() -> SavedGUI {
         s.remote = gui["remote"] as? String ?? "gdrive"
         s.batchMode = gui["batchMode"] as? String ?? "size"
         s.batchCount = max(2, min(20, (gui["batchCount"] as? NSNumber)?.intValue ?? 4))
+        s.pinnedDestinations = gui["pinnedDestinations"] as? [String] ?? []
+        s.recentDestinations = gui["recentDestinations"] as? [String] ?? []
     }
     if s.sources.isEmpty, let wizard = readJSON(wizardStateURL),
        let last = wizard["last"] as? [String: Any],
@@ -237,7 +241,9 @@ func saveGUISettings(_ s: SavedGUI) {
         "webJpeg": s.webJpeg,
         "remote": s.remote,
         "batchMode": s.batchMode,
-        "batchCount": s.batchCount
+        "batchCount": s.batchCount,
+        "pinnedDestinations": s.pinnedDestinations,
+        "recentDestinations": s.recentDestinations
     ], to: guiStateURL)
 }
 
@@ -310,30 +316,61 @@ func loadLedger() -> LedgerInfo? {
 // Drive folder browser
 // ---------------------------------------------------------------------------
 
+struct DriveSearchResult: Identifiable {
+    let id: String
+    let name: String
+    let path: String
+    let shared: Bool
+}
+
 final class DriveBrowser: ObservableObject {
     @Published var path: String = ""
     @Published var entries: [String] = []
     @Published var loading: Bool = false
     @Published var error: String = ""
     @Published var remote: String
+    @Published var searchResults: [DriveSearchResult] = []
+    @Published var searching: Bool = false
+
+    private var cache: [String: [String]] = [:]
 
     init(remote: String) {
         self.remote = remote
-        load("")
     }
 
     func switchRemote(_ newRemote: String) {
         guard newRemote != remote else { return }
         remote = newRemote
+        searchResults = []
         load("")
     }
 
-    func load(_ newPath: String) {
-        path = newPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        loading = true
+    func openAtDestination(_ dest: String) {
+        let trimmed = dest.trimmingCharacters(in: .newlines)
+        var target = trimmed
+        if trimmed.contains(":") {
+            let parts = trimmed.split(separator: ":", maxSplits: 1)
+            let r = String(parts[0])
+            if !r.isEmpty && !r.hasPrefix("http") { remote = r }
+            target = parts.count > 1 ? String(parts[1]) : ""
+        }
+        if target.hasPrefix("id:") || target.hasPrefix("//") { target = "" }
+        load(target)
+    }
+
+    func load(_ newPath: String, force: Bool = false) {
+        let cleaned = newPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        path = cleaned
         error = ""
+        let key = "\(remote):\(cleaned)"
+        if !force, let cached = cache[key] {
+            entries = cached
+            loading = false
+            return
+        }
+        loading = true
         entries = []
-        let spec = "\(remote):\(path)"
+        let spec = "\(remote):\(cleaned)"
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: rclonePath)
@@ -367,7 +404,50 @@ final class DriveBrowser: ObservableObject {
             if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                 names = arr.compactMap { ($0["IsDir"] as? Bool) == true ? ($0["Name"] as? String) : nil }.sorted()
             }
-            DispatchQueue.main.async { self.entries = names; self.loading = false }
+            DispatchQueue.main.async {
+                self.cache[key] = names
+                self.entries = names
+                self.loading = false
+            }
+        }
+    }
+
+    func searchAll(_ query: String) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { searchResults = []; return }
+        searching = true
+        error = ""
+        searchResults = []
+        let curRemote = remote
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: pythonPath)
+            p.arguments = [base.appendingPathComponent("uploader.py").path,
+                           "--remote", curRemote, "--search-folders", q]
+            p.currentDirectoryURL = base
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do { try p.run() } catch {
+                DispatchQueue.main.async { self.searching = false; self.error = error.localizedDescription }
+                return
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            DispatchQueue.main.async {
+                self.searching = false
+                if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    self.searchResults = arr.compactMap { d in
+                        guard let id = d["id"] as? String, let name = d["name"] as? String else { return nil }
+                        return DriveSearchResult(id: id, name: name,
+                                                 path: d["path"] as? String ?? "",
+                                                 shared: d["shared"] as? Bool ?? false)
+                    }
+                } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let err = obj["error"] as? String {
+                    self.error = err
+                }
+            }
         }
     }
 
@@ -383,8 +463,10 @@ final class DriveBrowser: ObservableObject {
 
     func createFolder(_ name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !clean.isEmpty else { return }
         let target = path.isEmpty ? clean : path + "/" + clean
+        let parentKey = "\(remote):\(path)"
         loading = true
         error = ""
         DispatchQueue.global().async {
@@ -410,7 +492,8 @@ final class DriveBrowser: ObservableObject {
                         ? "Could not create folder"
                         : String(errText.prefix(220))
                 } else {
-                    self.load(target)
+                    self.cache.removeValue(forKey: parentKey)
+                    self.load(target, force: true)
                 }
             }
         }
@@ -1338,22 +1421,91 @@ struct DriveBrowserView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showNewFolder = false
     @State private var newFolder = ""
+    @State private var filterText = ""
+    @State private var searchMode = false
+
+    private var filteredEntries: [String] {
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return browser.entries }
+        return browser.entries.filter { $0.lowercased().contains(q) }
+    }
+
+    private var breadcrumbParts: [(label: String, path: String)] {
+        var out: [(String, String)] = [(browser.remote + ":", "")]
+        let segs = browser.path.split(separator: "/").map(String.init)
+        var acc = ""
+        for s in segs {
+            acc = acc.isEmpty ? s : acc + "/" + s
+            out.append((s, acc))
+        }
+        return out
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Button { browser.up() } label: { Label("Up", systemImage: "arrow.up") }
+            // Clickable breadcrumb bar
+            HStack(spacing: 6) {
+                Button { browser.up() } label: { Image(systemName: "chevron.left") }
                     .disabled(browser.path.isEmpty)
-                Text("\(browser.remote):/\(browser.path)")
-                    .font(.system(.body, design: .monospaced))
-                    .lineLimit(1)
+                    .help("Go up one folder")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(Array(breadcrumbParts.enumerated()), id: \.offset) { idx, part in
+                            if idx > 0 {
+                                Text("/").foregroundStyle(.secondary).font(.caption)
+                            }
+                            Button(part.label) {
+                                searchMode = false
+                                filterText = ""
+                                browser.load(part.path)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(idx == breadcrumbParts.count - 1 ? .primary : Color.accentColor)
+                        }
+                    }
+                }
                 Spacer()
-                Button { browser.load(browser.path) } label: { Image(systemName: "arrow.clockwise") }
+                Button { browser.load(browser.path, force: true) } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Refresh from Drive")
             }
+
+            // Filter / Search all Drive bar
+            HStack(spacing: 8) {
+                TextField(searchMode ? "Search all Google Drive folders (press Enter)…" : "Filter this folder (Enter opens top match)…",
+                          text: $filterText)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        if searchMode {
+                            browser.searchAll(filterText)
+                        } else if let first = filteredEntries.first {
+                            filterText = ""
+                            browser.open(first)
+                        }
+                    }
+                Button(searchMode ? "Search" : "Search all Drive") {
+                    searchMode = true
+                    browser.searchAll(filterText)
+                }
+                .disabled(filterText.trimmingCharacters(in: .whitespaces).isEmpty || browser.searching)
+                if searchMode {
+                    Button("Browse") {
+                        searchMode = false
+                        browser.searchResults = []
+                    }
+                }
+            }
+
             if showNewFolder {
                 HStack(spacing: 8) {
-                    TextField("New folder name", text: $newFolder)
+                    TextField("New folder or nested path (e.g. Campjur/Day 3)", text: $newFolder)
                         .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            let name = newFolder
+                            newFolder = ""
+                            showNewFolder = false
+                            browser.createFolder(name)
+                        }
                     Button("Create") {
                         let name = newFolder
                         newFolder = ""
@@ -1369,26 +1521,68 @@ struct DriveBrowserView: View {
                 }
             } else {
                 Button { showNewFolder = true } label: {
-                    Label("New folder…", systemImage: "folder.badge.plus")
+                    Label("New folder (or nested path)…", systemImage: "folder.badge.plus")
                 }
                 .buttonStyle(.plain)
             }
-            if browser.loading {
+
+            if searchMode {
+                if browser.searching {
+                    HStack { ProgressView(); Text("Searching all Drive folders…").foregroundStyle(.secondary) }
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                } else if !browser.error.isEmpty {
+                    Text(browser.error).font(.caption).foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
+                } else if browser.searchResults.isEmpty {
+                    Text("No matching folders found.").font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                } else {
+                    List(browser.searchResults) { res in
+                        Button {
+                            if res.shared || res.path.isEmpty {
+                                destination = "\(browser.remote):id:\(res.id)"
+                            } else {
+                                destination = "\(browser.remote):\(res.path)"
+                            }
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: res.shared ? "person.2.fill" : "folder.fill")
+                                        .foregroundStyle(res.shared ? .blue : .orange)
+                                    Text(res.name).font(.callout.weight(.medium))
+                                }
+                                Text(res.shared || res.path.isEmpty ? "Shared folder (ID: \(res.id))" : res.path)
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(minHeight: 240)
+                }
+            } else if browser.loading {
                 HStack { ProgressView(); Text("Listing Drive…").foregroundStyle(.secondary) }
-                    .frame(maxWidth: .infinity, minHeight: 120)
+                    .frame(maxWidth: .infinity, minHeight: 240)
             } else if !browser.error.isEmpty {
                 Text(browser.error).font(.caption).foregroundStyle(.red)
                     .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, minHeight: 240, alignment: .topLeading)
             } else {
-                List(browser.entries, id: \.self) { name in
-                    Button { browser.open(name) } label: { Label(name, systemImage: "folder") }
-                        .buttonStyle(.plain)
+                List(filteredEntries, id: \.self) { name in
+                    Button {
+                        filterText = ""
+                        browser.open(name)
+                    } label: {
+                        Label(name, systemImage: "folder")
+                    }
+                    .buttonStyle(.plain)
                 }
                 .frame(minHeight: 240)
             }
+
             HStack {
-                Text("Pick the folder the files should land in.").font(.caption).foregroundStyle(.secondary)
+                Text("Tip: you can also paste any drive.google.com folder link directly in Step 2.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Use this folder") {
@@ -1399,7 +1593,7 @@ struct DriveBrowserView: View {
             }
         }
         .padding(20)
-        .frame(width: 560, height: 440)
+        .frame(width: 620, height: 480)
     }
 }
 
@@ -1426,6 +1620,9 @@ struct ContentView: View {
     @State private var fileFilter: String = "all"
     @State private var showAdvanced: Bool = false
     @State private var showDedupe = false
+    @State private var pinnedDestinations: [String]
+    @State private var recentDestinations: [String]
+    @State private var resolvingLink = false
     @State private var transfers: Int
     @State private var selectedBatchID: Int?
     @State private var bwlimit: String
@@ -1472,6 +1669,8 @@ struct ContentView: View {
         _remotes = State(initialValue: avail)
         _batchMode = State(initialValue: s.batchMode)
         _batchCount = State(initialValue: s.batchCount)
+        _pinnedDestinations = State(initialValue: s.pinnedDestinations)
+        _recentDestinations = State(initialValue: s.recentDestinations)
         _transfers = State(initialValue: s.transfers)
         _selectedBatchID = State(initialValue: nil)
         _bwlimit = State(initialValue: s.bwlimit)
@@ -1509,7 +1708,14 @@ struct ContentView: View {
         }
         .frame(minWidth: 880, minHeight: 760)
         .onChange(of: sources) { _ in persist() }
-        .onChange(of: destination) { _ in persist() }
+        .onChange(of: destination) { val in
+            if val.contains("drive.google.com/") && !resolvingLink {
+                resolvePastedDriveURL(val)
+            }
+            persist()
+        }
+        .onChange(of: pinnedDestinations) { _ in persist() }
+        .onChange(of: recentDestinations) { _ in persist() }
         .onChange(of: batchGB) { _ in persist() }
         .onChange(of: keepStructure) { _ in persist() }
         .onChange(of: restoreAfterUpload) { _ in persist() }
@@ -1737,23 +1943,61 @@ struct ContentView: View {
 
     private var destinationBox: some View {
         GroupBox(label: Text("2 · Drive destination").bold()) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Picker("Account", selection: $remote) {
                     ForEach(remotes, id: \.self) { r in
                         Text("\(r):").tag(r)
                     }
                 }
                 .labelsHidden()
-                .frame(width: 105)
-                TextField("gdrive:UC/2026/Event/Dokum/Videos", text: $destination)
+                .frame(width: 98)
+                TextField("Paste a Drive URL or path (e.g. gdrive:UC/2026/Event)", text: $destination)
                     .textFieldStyle(.roundedBorder)
+                if resolvingLink {
+                    ProgressView().controlSize(.small)
+                }
+                Menu {
+                    let cur = destination.trimmingCharacters(in: .newlines)
+                    if !cur.isEmpty {
+                        if pinnedDestinations.contains(cur) {
+                            Button("Unpin current folder") {
+                                pinnedDestinations.removeAll { $0 == cur }
+                            }
+                        } else {
+                            Button("Pin current folder") {
+                                pinnedDestinations.insert(cur, at: 0)
+                            }
+                        }
+                        Divider()
+                    }
+                    if !pinnedDestinations.isEmpty {
+                        Section("Pinned") {
+                            ForEach(pinnedDestinations, id: \.self) { item in
+                                Button("★ \(item)") { destination = item }
+                            }
+                        }
+                    }
+                    if !recentDestinations.isEmpty {
+                        Section("Recent") {
+                            ForEach(recentDestinations, id: \.self) { item in
+                                Button(item) { destination = item }
+                            }
+                        }
+                    }
+                    if pinnedDestinations.isEmpty && recentDestinations.isEmpty {
+                        Text("No pinned or recent folders yet")
+                    }
+                } label: {
+                    Image(systemName: pinnedDestinations.contains(destination.trimmingCharacters(in: .newlines)) ? "star.fill" : "star")
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .help("Pinned & recent Drive folders")
                 Button {
                     browsingSource = nil
-                    browser.switchRemote(remote)
-                    browser.load(browser.path)
+                    browser.openAtDestination(destination)
                     showDriveBrowser = true
                 } label: {
-                    Label("Browse Drive…", systemImage: "folder")
+                    Label("Browse…", systemImage: "folder")
                 }
                 Button("Open Drive") {
                     let target = runner.destURL.isEmpty ? "https://drive.google.com/drive/my-drive" : runner.destURL
@@ -1776,9 +2020,70 @@ struct ContentView: View {
             }
             .padding(.top, 4)
             Text(extendedMode
-                 ? "Shared default. A source with its own destination (Extended mode) overrides this."
-                 : "Browse Drive… fills this path visually. Switch accounts or re-auth anytime via Account.")
+                 ? "Shared default. Paste any drive.google.com folder link or use ★ for pinned/recent folders."
+                 : "Paste any Google Drive folder link, pick from ★ pinned/recent, or click Browse… (supports Search all Drive).")
                 .font(.caption).foregroundStyle(.secondary).padding(.top, 2)
+        }
+    }
+
+    private func resolvePastedDriveURL(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("drive.google.com/") else { return }
+        resolvingLink = true
+        let curRemote = remote
+        runner.status = "Resolving Google Drive link…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: pythonPath)
+            p.arguments = [base.appendingPathComponent("uploader.py").path,
+                           "--remote", curRemote, "--resolve-url", trimmed]
+            p.currentDirectoryURL = base
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do { try p.run() } catch {
+                DispatchQueue.main.async {
+                    resolvingLink = false
+                    runner.status = "Could not resolve Drive link"
+                }
+                return
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            DispatchQueue.main.async {
+                resolvingLink = false
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    runner.status = "Could not parse Drive link"
+                    return
+                }
+                if let err = obj["error"] as? String {
+                    runner.status = "Drive link error: \(err)"
+                    return
+                }
+                let path = obj["path"] as? String ?? ""
+                let fid = obj["id"] as? String ?? ""
+                let name = obj["name"] as? String ?? ""
+                let shared = obj["shared"] as? Bool ?? false
+                if !shared && !path.isEmpty {
+                    destination = "\(curRemote):\(path)"
+                    rememberRecentDestination(destination)
+                    runner.status = "Resolved Drive link → \(path)"
+                } else if !fid.isEmpty {
+                    destination = "\(curRemote):id:\(fid)"
+                    rememberRecentDestination(destination)
+                    runner.status = "Resolved shared Drive folder: \(name)"
+                }
+            }
+        }
+    }
+
+    private func rememberRecentDestination(_ dest: String) {
+        let clean = dest.trimmingCharacters(in: .newlines)
+        guard !clean.isEmpty && !clean.contains("drive.google.com/") else { return }
+        recentDestinations.removeAll { $0 == clean }
+        recentDestinations.insert(clean, at: 0)
+        if recentDestinations.count > 8 {
+            recentDestinations = Array(recentDestinations.prefix(8))
         }
     }
 
@@ -1912,6 +2217,7 @@ struct ContentView: View {
         HStack(spacing: 12) {
             Button {
                 persist()
+                rememberRecentDestination(destination)
                 guard !enabledSources.isEmpty else {
                     runner.status = "Enable at least one source folder"
                     return
@@ -2673,7 +2979,9 @@ struct ContentView: View {
                                  webJpeg: webJpeg,
                                  remote: remote,
                                  batchMode: batchMode,
-                                 batchCount: batchCount))
+                                 batchCount: batchCount,
+                                 pinnedDestinations: pinnedDestinations,
+                                 recentDestinations: recentDestinations))
     }
 }
 
