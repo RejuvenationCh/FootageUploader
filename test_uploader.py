@@ -780,6 +780,30 @@ class TestV2Features(UploaderTestBase):
         self.assertEqual(cmd[cmd.index("--drive-root-folder-id") + 1], "10hxlZNclVxqkfxpQ3M46KOVu3y_GP1IV")
         self.assertEqual(app.dest_root(), "gdrive:")
 
+    def test_upload_cmd_sets_16m_upload_cutoff(self):
+        self.make_batch("Batch 01 - 1.0GB", [100])
+        app = self.app()
+        app.discover()
+        cmd = app.upload_cmd(app.batches[0])
+        self.assertIn("--drive-upload-cutoff", cmd)
+        self.assertEqual(cmd[cmd.index("--drive-upload-cutoff") + 1], "16M")
+
+    def test_oauth_token_cache_avoids_redundant_refresh(self):
+        import drive_io
+        from unittest.mock import patch
+
+        cache = self.root / "tok.json"
+        cache.write_text(
+            json.dumps({"gdrive": {"access_token": "cached-tok", "expires_at": time.time() + 1800}}),
+            encoding="utf-8",
+        )
+        conf = self.root / "rclone.conf"
+        conf.write_text("[gdrive]\n", encoding="utf-8")
+        with patch("urllib.request.urlopen") as mock_open:
+            tok = drive_io.get_drive_token(conf, "gdrive", cache_path=cache)
+        self.assertEqual(tok, "cached-tok")
+        mock_open.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

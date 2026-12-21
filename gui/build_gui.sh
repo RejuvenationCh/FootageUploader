@@ -4,7 +4,6 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP="$HOME/Desktop/Footage Uploader.app"
-SRC="$HERE/FootageUploader.swift"
 ICON="$HOME/Desktop/New Upload.app/Contents/Resources/AppIcon.icns"
 
 rm -rf "$APP"
@@ -19,7 +18,7 @@ fi
 xcrun swiftc -O -swift-version 5 -parse-as-library \
   -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  "$SRC" -o "$APP/Contents/MacOS/Footage Uploader"
+  "$HERE"/*.swift -o "$APP/Contents/MacOS/Footage Uploader"
 
 chmod +x "$APP/Contents/MacOS/Footage Uploader"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist" >/dev/null

@@ -1,5 +1,6 @@
 # Secrets & OAuth credentials (NEVER commit)
 rclone.conf
+.token_cache.json
 
 # Binaries & build artifacts
 bin/

@@ -32,6 +32,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from drive_io import (
+    JUNK_DIRS,
+    JUNK_EXTS,
+    JUNK_NAMES,
+    SKIP_FILES as SKIP_NAMES,
+    human_bytes,
+    load_json,
+    preflight_drive as _preflight_drive,
+)
+
 BASE = Path(__file__).resolve().parent
 RCLONE_LOCAL = BASE / "bin" / "rclone"
 RCONF = BASE / "rclone.conf"
@@ -44,36 +54,11 @@ DEFAULT_BATCH_GB = 9.0
 MIN_BATCH_GB = 0.15
 MAX_BATCH_GB = 10.0
 BATCH_RE = re.compile(r"^Batch\s+\d+", re.IGNORECASE)
-SKIP_NAMES = {
-    ".DS_Store",
-    "_manifest.csv",
-    "_README_upload.md",
-    "_undo_batches.sh",
-    "Start Upload.command",
-    "New Upload.command",
-}
-JUNK_EXTS = {".thm", ".lrv", ".xmp"}
-JUNK_NAMES = {"thumbs.db", "desktop.ini"}
-JUNK_DIRS = {".spotlight-v100", ".fseventsd"}
 
 
 # --------------------------------------------------------------------- utils
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def human_bytes(n) -> str:
-    try:
-        n = float(n)
-    except (TypeError, ValueError):
-        return "—"
-    if n < 1000:
-        return f"{int(n)} B"
-    for unit in ("KB", "MB", "GB", "TB"):
-        n /= 1000.0
-        if n < 1000 or unit == "TB":
-            return f"{n:.2f} {unit}"
-    return f"{n:.2f} TB"
 
 
 def clean_path(raw: str) -> Path:
@@ -383,14 +368,6 @@ def move_files(root: Path, batches: list[dict], keep_structure: bool = False) ->
 
 
 # ----------------------------------------------------------- config / state
-def load_json(path: Path, default):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return default
-
-
 def write_no_move_plan(
     root: Path,
     batches: list[dict],
@@ -435,35 +412,10 @@ def write_no_move_plan(
 def preflight_drive(remote: str, needed_bytes: int = 0) -> tuple[bool, str]:
     """Check Drive connectivity, OAuth validity, and free quota via rclone about."""
     rclone = str(RCLONE_LOCAL) if RCLONE_LOCAL.exists() else shutil.which("rclone")
-    if not rclone or not RCONF.exists():
-        return False, "rclone or rclone.conf missing — run Re-auth.command"
-    cmd = [rclone, "about", f"{remote}:", "--config", str(RCONF), "--json"]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        return False, "Google Drive pre-flight timed out — check your internet connection"
-    except OSError as exc:
-        return False, f"could not run rclone: {exc}"
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout).strip()
-        low = err.lower()
-        if any(p in low for p in ("invalid_grant", "token expired", "couldn't fetch token", "401")):
-            return False, "Google Drive login expired — run Re-auth.command"
-        last = err.splitlines()[-1] if err else f"rclone exit {res.returncode}"
-        return False, f"Drive unreachable: {last}"
-    try:
-        info = json.loads(res.stdout or "{}")
-    except json.JSONDecodeError:
-        return True, "Drive reachable"
-    free = info.get("free")
-    if isinstance(free, (int, float)) and needed_bytes > 0 and free < needed_bytes:
-        return (
-            False,
-            f"Not enough Google Drive space: {human_bytes(free)} free, need {human_bytes(needed_bytes)}",
-        )
-    if isinstance(free, (int, float)):
-        return True, f"Drive OK · {human_bytes(free)} free"
-    return True, "Drive OK"
+    if not rclone:
+        return False, "rclone binary missing"
+    ok, msg, _ = _preflight_drive(rclone, RCONF, remote, needed_bytes=needed_bytes)
+    return ok, msg
 
 
 def update_config(

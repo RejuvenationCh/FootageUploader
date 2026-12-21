@@ -44,6 +44,20 @@ from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from drive_io import (
+    DRIVE_FOLDER_URL_RE,
+    JUNK_EXCLUDES,
+    JUNK_EXTS,
+    JUNK_NAMES,
+    SKIP_FILES,
+    extract_drive_folder_id,
+    get_drive_token,
+    human_bytes,
+    list_remotes as _list_remotes,
+    load_json,
+    preflight_drive,
+)
+
 try:
     import curses
 except Exception:  # pragma: no cover - only missing on non-unix
@@ -57,26 +71,14 @@ CONFIG_PATH = BASE / "config.json"
 STATE_PATH = BASE / "state.json"
 LOG_PATH = BASE / "upload.log"
 
-SKIP_FILES = {
-    ".DS_Store",
-    "_manifest.csv",
-    "_README_upload.md",
-    "_undo_batches.sh",
-    "Start Upload.command",
-    "New Upload.command",
-}
-
-JUNK_EXTS = {".thm", ".lrv", ".xmp"}
-JUNK_NAMES = {"thumbs.db", "desktop.ini"}
-JUNK_EXCLUDES = ("*.THM", "*.thm", "*.LRV", "*.lrv", "*.xmp", "*.XMP", "Thumbs.db", "desktop.ini")
-
 DEFAULT_CONFIG = {
     "source_root": "",
     "remote": "gdrive",
     "remote_path": "",
-    "transfers": 6,
+    "transfers": 8,
     "checkers": 16,
     "chunk_size": "128M",
+    "upload_cutoff": "16M",
     "auto_advance": True,
     "autostart": True,
     "keep_structure": False,
@@ -94,65 +96,8 @@ DEFAULT_CONFIG = {
 }
 
 
-DRIVE_FOLDER_URL_RE = re.compile(
-    r"(?:drive\.google\.com/(?:drive/(?:u/\d+/)?folders/|open\?id=)|^id:)([A-Za-z0-9_-]{10,})"
-)
-
-
-def extract_drive_folder_id(raw: str) -> str | None:
-    """Extract a Google Drive folder ID from a Drive URL or 'id:<ID>' spec."""
-    m = DRIVE_FOLDER_URL_RE.search((raw or "").strip())
-    return m.group(1) if m else None
-
-
 def list_remotes(rconf: Path = RCONF) -> list[str]:
-    """Return all configured remote names from rclone.conf."""
-    cp = configparser.ConfigParser()
-    try:
-        cp.read(rconf, encoding="utf-8")
-    except OSError:
-        return []
-    return list(cp.sections())
-
-
-def preflight_drive(
-    rclone: str,
-    rconf: Path,
-    remote: str,
-    needed_bytes: int = 0,
-) -> tuple[bool, str, int | None]:
-    """Verify Drive reachability, OAuth token, and free quota via rclone about."""
-    if not rconf.exists():
-        return False, "rclone.conf missing — run Re-auth.command", None
-    cmd = [rclone, "about", f"{remote}:", "--config", str(rconf), "--json"]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        return False, "Google Drive pre-flight timed out — check internet connection", None
-    except OSError as exc:
-        return False, f"could not run rclone: {exc}", None
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout).strip()
-        low = err.lower()
-        if any(p in low for p in ("invalid_grant", "token expired", "couldn't fetch token", "401")):
-            return False, "Google Drive login expired — run Re-auth.command", None
-        last = err.splitlines()[-1] if err else f"rclone exit {res.returncode}"
-        return False, f"Drive unreachable: {last}", None
-    free = None
-    try:
-        info = json.loads(res.stdout or "{}")
-        if isinstance(info.get("free"), (int, float)):
-            free = int(info["free"])
-    except json.JSONDecodeError:
-        pass
-    if free is not None and needed_bytes > 0 and free < needed_bytes:
-        return (
-            False,
-            f"Not enough Google Drive space: {human_bytes(free)} free, need {human_bytes(needed_bytes)}",
-            free,
-        )
-    msg = f"Drive OK ({remote}:) · {human_bytes(free)} free" if free is not None else f"Drive OK ({remote}:)"
-    return True, msg, free
+    return _list_remotes(rconf)
 
 
 def prepare_web_jpeg_copy(src: Path, dst: Path, max_px: int = 2048, quality: int = 82) -> Path:
@@ -188,20 +133,6 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def human_bytes(n) -> str:
-    try:
-        n = float(n)
-    except (TypeError, ValueError):
-        return "—"
-    if n < 1000:
-        return f"{int(n)} B"
-    for unit in ("KB", "MB", "GB", "TB"):
-        n /= 1000.0
-        if n < 1000 or unit == "TB":
-            return f"{n:.2f} {unit}"
-    return f"{n:.2f} TB"
-
-
 def human_speed(n) -> str:
     if not n:
         return "—"
@@ -220,16 +151,6 @@ def human_eta(sec) -> str:
     if sec >= 60:
         return f"{sec // 60}m {sec % 60:02d}s"
     return f"{sec}s"
-
-
-def load_json(path: Path, default):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return default
-    except (json.JSONDecodeError, OSError):
-        return default
 
 
 def clean_logs(log_path: Path, reports_dir: Path) -> int:
@@ -859,6 +780,8 @@ class App:
             str(self.cfg["checkers"]),
             "--drive-chunk-size",
             str(self.cfg["chunk_size"]),
+            "--drive-upload-cutoff",
+            str(self.cfg.get("upload_cutoff") or "16M"),
             "--no-traverse" if use_no_traverse else "--fast-list",
             "--drive-pacer-min-sleep",
             "10ms",
@@ -1150,6 +1073,30 @@ class App:
             self.log(f"upload failed: {b['name']} — {b['msg']}")
             return "error"
 
+        checksums = bool(self.cfg.get("verify_checksums"))
+        # Fast path: rclone copy natively verifies Drive's server-side MD5 on every
+        # uploaded file. If every file in this batch was explicitly logged as Copied
+        # and extra local MD5 re-hashing wasn't requested, skip redundant lsjson -R.
+        all_copied = bool(b["files"]) and set(b.get("done_files") or ()) >= set(b["files"].keys())
+        if all_copied and not checksums:
+            with self.lock:
+                b["status"] = "verified"
+                b["done"] = b["bytes"]
+                b["present"] = len(b["files"])
+                b["present_bytes"] = b["bytes"]
+                b["done_files"] = set(b["files"])
+                b["active_files"] = set()
+                b["verified_at"] = now_iso()
+                b["msg"] = ""
+            b.pop("retry_files", None)
+            self.write_report(b, {name: "verified" for name in b["files"]})
+            self.save_state()
+            with self.public_lock:
+                self.ensure_public_viewer(force=False)
+            self.log(f"verified (fast): {b['name']} ({len(b['files'])}/{len(b['files'])})")
+            self.write_status_snapshot(force=True)
+            return "verified"
+
         with self.lock:
             b["status"] = "verifying"
             b["done"] = b["bytes"]
@@ -1158,7 +1105,6 @@ class App:
             self.phase = "verifying"
             self.status_msg = f"Verifying {b['count']} file(s) on Google Drive… please wait"
         self.write_status_snapshot(force=True)
-        checksums = bool(self.cfg.get("verify_checksums"))
         local_hashes: dict[str, str] = {}
         if checksums:
             with self.lock:
@@ -1412,23 +1358,9 @@ class App:
         except Exception:
             pass
 
-    def _drive_token(self) -> str:
-        """Refresh an OAuth access token from rclone.conf (personal client)."""
-        cp = configparser.ConfigParser()
-        cp.read(RCONF)
-        conf = cp[self.cfg.get("remote") or "gdrive"]
-        token = json.loads(conf["token"])
-        data = urllib.parse.urlencode(
-            {
-                "client_id": conf["client_id"],
-                "client_secret": conf["client_secret"],
-                "refresh_token": token["refresh_token"],
-                "grant_type": "refresh_token",
-            }
-        ).encode()
-        req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data)
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return str(json.load(resp)["access_token"])
+    def _drive_token(self, force_refresh: bool = False) -> str:
+        """Return a cached or freshly refreshed OAuth access token from rclone.conf."""
+        return get_drive_token(RCONF, str(self.cfg.get("remote") or "gdrive"), force_refresh=force_refresh)
 
     def _drive_api_get(self, path_and_query: str, token: str) -> dict:
         req = urllib.request.Request(
