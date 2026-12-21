@@ -2,7 +2,6 @@ import SwiftUI
 import AppKit
 import Foundation
 import UniformTypeIdentifiers
-import QuickLookThumbnailing
 import Darwin
 
 // ---------------------------------------------------------------------------
@@ -1618,7 +1617,9 @@ struct ContentView: View {
     @State private var batchMode: String
     @State private var batchCount: Int
     @State private var fileFilter: String = "all"
-    @State private var showAdvanced: Bool = false
+    @State private var activeTab: String = "upload"
+    @State private var showSettings: Bool = false
+    @State private var expandSetupWhileRunning: Bool = false
     @State private var showDedupe = false
     @State private var pinnedDestinations: [String]
     @State private var recentDestinations: [String]
@@ -1690,23 +1691,73 @@ struct ContentView: View {
         _sourceDestinations = State(initialValue: s.sourceDestinations)
     }
 
+    private var hasActiveActivity: Bool {
+        runner.running || !runner.batchRows.isEmpty || runner.phase == "done" || runner.phase == "error"
+    }
+
+    private var activeAdvancedBadges: [String] {
+        var tags: [String] = []
+        if !bwlimit.trimmingCharacters(in: .whitespaces).isEmpty { tags.append("BW \(bwlimit)") }
+        if verifyChecksums { tags.append("MD5") }
+        if webJpeg { tags.append("Web JPEGs") }
+        if scheduleEnabled { tags.append("Sched \(scheduleAt)") }
+        if batchWorkers > 1 { tags.append("\(batchWorkers) parallel batches") }
+        if maxFiles > 0 { tags.append("Max \(maxFiles) files") }
+        if finishAction != "none" { tags.append("Finish: \(finishAction)") }
+        if !skipJunk { tags.append("Include junk") }
+        if !publicViewer { tags.append("Private Drive") }
+        return tags
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                header
-            sourceBox
-            destinationBox
-            batchBox
-            controls
-            progressBox
-            batchTableView
-            fileGalleryView
-            historyBox
-                logBox
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if activeTab == "upload" {
+                        if !runner.running || expandSetupWhileRunning {
+                            sourceBox
+                            destinationBox
+                            batchBox
+                        } else {
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.fill").foregroundStyle(.orange)
+                                Text(runner.lastSourceName.isEmpty ? "Uploading" : runner.lastSourceName)
+                                    .font(.callout.weight(.medium))
+                                Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
+                                Text(destination).font(.callout).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Button("Show setup") { expandSetupWhileRunning = true }
+                                    .buttonStyle(.borderless).font(.caption)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.secondary.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        controls
+                        if hasActiveActivity {
+                            progressBox
+                            if runner.batchRows.count > 1 {
+                                batchTableView
+                            }
+                            fileGalleryView
+                        }
+                    } else if activeTab == "history" {
+                        historyBox
+                    } else {
+                        logBox
+                    }
+                }
+                .padding(20)
             }
-            .padding(20)
         }
-        .frame(minWidth: 880, minHeight: 760)
+        .frame(minWidth: 820, minHeight: 620)
         .onChange(of: sources) { _ in persist() }
         .onChange(of: destination) { val in
             if val.contains("drive.google.com/") && !resolvingLink {
@@ -1762,6 +1813,7 @@ struct ContentView: View {
             if !text.isEmpty && !runner.planning { showPlan = true }
         }
         .onChange(of: runner.running) { running in
+            if running { expandSetupWhileRunning = false }
             if !running { refreshHistory() }
         }
         .onAppear {
@@ -1798,6 +1850,9 @@ struct ContentView: View {
             }
             .padding(20)
             .frame(width: 560, height: 360)
+        }
+        .sheet(isPresented: $showSettings) {
+            settingsSheet
         }
         .sheet(isPresented: $showDriveBrowser) {
             DriveBrowserView(browser: browser, destination: browserDestination)
@@ -1844,22 +1899,82 @@ struct ContentView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Image(systemName: "arrow.up.circle.fill")
-                .font(.system(size: 40))
+                .font(.system(size: 28))
                 .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Files → Google Drive")
-                    .font(.system(size: 23, weight: .bold))
-                Text("Batch, upload and verify any file type — one or many source folders.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
+            Text("Footage Uploader")
+                .font(.system(size: 18, weight: .bold))
             Spacer()
-            Button { showHelp = true } label: { Image(systemName: "questionmark.circle").font(.system(size: 20)) }
+            Picker("View", selection: $activeTab) {
+                Text("Upload").tag("upload")
+                Text((ledger != nil && (ledger!.verified < ledger!.total)) ? "History •" : "History").tag("history")
+                Text(runner.phase == "error" ? "Log •" : "Log").tag("log")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape").font(.system(size: 16))
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(",", modifiers: .command)
+            .help("Settings (⌘,)")
+            Button { showHelp = true } label: { Image(systemName: "questionmark.circle").font(.system(size: 16)) }
                 .buttonStyle(.plain)
                 .help("How this works")
         }
+    }
+
+    private var settingsSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Upload Settings").font(.headline)
+            Form {
+                Section("Transfer & Verification") {
+                    HStack(spacing: 10) {
+                        Text("Bandwidth limit")
+                        TextField("unlimited — e.g. 20M", text: $bwlimit)
+                            .textFieldStyle(.roundedBorder).frame(width: 150)
+                    }
+                    Stepper("Parallel batches: \(batchWorkers)", value: $batchWorkers, in: 1...4)
+                    Stepper("Max files per batch: \(maxFiles == 0 ? "no limit" : "\(maxFiles)")",
+                            value: $maxFiles, in: 0...5000, step: 50)
+                    Toggle("Skip camera & OS junk (.THM, .LRV, .xmp, Thumbs.db)", isOn: $skipJunk)
+                    Toggle("Public Drive link (anyone with link can preview)", isOn: $publicViewer)
+                    Toggle("Upload web-sized JPEG copies (2048px via macOS sips)", isOn: $webJpeg)
+                    Toggle("Verify MD5 checksums after upload (slower)", isOn: $verifyChecksums)
+                    Toggle("Write per-file CSV report in reports/", isOn: $reportEnabled)
+                }
+                Section("Automation & Safety") {
+                    Toggle("Auto-create Drive subfolder per source", isOn: $autoSubfolder)
+                    Toggle("Warn on duplicate filenames across sources", isOn: $detectDuplicates)
+                    Toggle("Desktop notifications on finish/error", isOn: $notifications)
+                    if !noMove {
+                        Toggle("Restore original folders after upload", isOn: $restoreAfterUpload)
+                    }
+                    Picker("When queue finishes", selection: $finishAction) {
+                        Text("Do nothing").tag("none")
+                        Text("Sleep the Mac").tag("sleep")
+                        Text("Eject the source SSD").tag("eject")
+                        Text("Quit the app").tag("quit")
+                    }
+                    HStack(spacing: 10) {
+                        Toggle("Schedule start", isOn: $scheduleEnabled)
+                        TextField("01:00", text: $scheduleAt)
+                            .textFieldStyle(.roundedBorder).frame(width: 64)
+                            .disabled(!scheduleEnabled)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Done") { showSettings = false }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(width: 520, height: 520)
     }
 
     private var sourceBox: some View {
@@ -2088,10 +2203,20 @@ struct ContentView: View {
     }
 
     private var batchBox: some View {
-        GroupBox(label: Text("3 · Batching, speed & options").bold()) {
-            VStack(alignment: .leading, spacing: 6) {
+        GroupBox(label: HStack {
+            Text("3 · Options").bold()
+            Spacer()
+            if runner.running {
+                Button("Hide setup") { expandSetupWhileRunning = false }
+                    .buttonStyle(.borderless).font(.caption)
+            }
+            Button { showSettings = true } label: {
+                Label("More settings…", systemImage: "slider.horizontal.3").font(.caption)
+            }
+            .buttonStyle(.borderless)
+        }) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
-                    Text("Batching").font(.callout)
                     Picker("Batching", selection: $batchMode) {
                         Text("Single batch").tag("single")
                         Text("Split into N").tag("count")
@@ -2099,116 +2224,38 @@ struct ContentView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: 320)
-                }
-                .padding(.top, 4)
+                    .frame(width: 290)
 
-                if batchMode == "count" {
-                    HStack(spacing: 12) {
-                        Text("Number of batches").font(.callout)
-                        Stepper(value: $batchCount, in: 2...20) {
-                            Text("\(batchCount) batches").monospacedDigit().frame(width: 72, alignment: .trailing)
-                        }
-                        Text("Automatically divides total size evenly into \(batchCount) batches.")
-                            .font(.caption).foregroundStyle(.secondary)
+                    if batchMode == "count" {
+                        Stepper("\(batchCount) batches", value: $batchCount, in: 2...20)
+                            .monospacedDigit()
+                    } else if batchMode == "size" {
+                        Slider(value: $batchGB, in: 0.15...10, step: 0.05).frame(maxWidth: 160)
+                        Text(batchGB < 1 ? String(format: "%.2f GB", batchGB) : String(format: "%.1f GB", batchGB))
+                            .monospacedDigit().frame(width: 56, alignment: .trailing)
                     }
-                } else if batchMode == "size" {
-                    HStack(spacing: 10) {
-                        Slider(value: $batchGB, in: 0.15...10, step: 0.05)
-                        Text(batchGB < 1
-                             ? String(format: "%.2f GB", batchGB)
-                             : String(format: "%.1f GB", batchGB))
-                            .monospacedDigit().frame(width: 64, alignment: .trailing)
-                        Stepper("", value: $batchGB, in: 0.15...10, step: 0.05).labelsHidden()
-                        Menu("Presets") {
-                            Button("150 MB") { batchGB = 0.15 }
-                            Button("250 MB") { batchGB = 0.25 }
-                            Button("500 MB") { batchGB = 0.5 }
-                            Button("1 GB") { batchGB = 1 }
-                            Button("2 GB") { batchGB = 2 }
-                            Button("5 GB") { batchGB = 5 }
-                            Button("9 GB") { batchGB = 9 }
-                        }
-                        .menuStyle(.borderlessButton).fixedSize()
-                    }
-                } else {
-                    Text("Uploads all files in 1 batch — fastest for 1,000+ small files (no split overhead).")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
 
-                HStack(spacing: 18) {
-                    Toggle("Zero-move (leave SSD folders untouched)", isOn: $noMove)
-                    Toggle("Keep folder structure on Drive", isOn: $keepStructure)
-                    Toggle("Skip camera/OS junk", isOn: $skipJunk)
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Text("Parallel files").font(.callout).foregroundStyle(.secondary)
+                        Stepper(value: $transfers, in: 1...16) {
+                            Text("\(transfers)").monospacedDigit().frame(width: 22, alignment: .trailing)
+                        }
+                    }
                 }
                 .padding(.top, 2)
-
-                if !noMove {
-                    Toggle("Restore original folders after upload", isOn: $restoreAfterUpload)
-                }
 
                 HStack(spacing: 16) {
-                    HStack(spacing: 8) {
-                        Text("Simultaneous uploads").font(.callout)
-                        Stepper(value: $transfers, in: 1...16) {
-                            Text("\(transfers)").monospacedDigit().frame(width: 24, alignment: .trailing)
-                        }
+                    Toggle("Zero-move (leave SSD untouched)", isOn: $noMove)
+                    Toggle("Keep folder structure", isOn: $keepStructure)
+                    if !activeAdvancedBadges.isEmpty {
+                        Spacer()
+                        Text(activeAdvancedBadges.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    Toggle("Public Drive link (previews)", isOn: $publicViewer)
                 }
-
-                DisclosureGroup(isExpanded: $showAdvanced) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 12) {
-                            Text("Parallel batches").font(.callout)
-                            Stepper(value: $batchWorkers, in: 1...4) {
-                                Text("\(batchWorkers)").monospacedDigit().frame(width: 22, alignment: .trailing)
-                            }
-                            Text("1 = one batch at a time").font(.caption).foregroundStyle(.secondary)
-                        }
-                        HStack(spacing: 12) {
-                            Text("Max files per batch").font(.callout)
-                            Stepper(value: $maxFiles, in: 0...5000, step: 50) {
-                                Text(maxFiles == 0 ? "no limit" : "\(maxFiles)")
-                                    .monospacedDigit().frame(width: 64, alignment: .trailing)
-                            }
-                            Text("0 = only the GB cap").font(.caption).foregroundStyle(.secondary)
-                        }
-                        HStack(spacing: 10) {
-                            Text("Bandwidth limit").font(.callout)
-                            TextField("unlimited — e.g. 20M", text: $bwlimit)
-                                .textFieldStyle(.roundedBorder).frame(width: 150)
-                            Text("empty = full speed").font(.caption).foregroundStyle(.secondary)
-                        }
-                        HStack(spacing: 10) {
-                            Picker("When the queue finishes", selection: $finishAction) {
-                                Text("Do nothing").tag("none")
-                                Text("Sleep the Mac").tag("sleep")
-                                Text("Eject the source SSD").tag("eject")
-                                Text("Quit the app").tag("quit")
-                            }
-                            .pickerStyle(.menu)
-                        }
-                        Toggle("Upload web-sized JPEG copies (2048px via macOS sips; originals untouched)", isOn: $webJpeg)
-                        Toggle("Verify MD5 checksums after each batch (slower, catches corruption)", isOn: $verifyChecksums)
-                        Toggle("Write a per-file upload report (CSV in reports/)", isOn: $reportEnabled)
-                        Toggle("Auto-create a Drive subfolder for each source", isOn: $autoSubfolder)
-                        Toggle("Warn about duplicate filenames across sources", isOn: $detectDuplicates)
-                        Toggle("Notify me when the queue finishes or fails", isOn: $notifications)
-                        HStack(spacing: 10) {
-                            Toggle("Schedule the start", isOn: $scheduleEnabled)
-                            TextField("01:00", text: $scheduleAt)
-                                .textFieldStyle(.roundedBorder).frame(width: 64)
-                                .disabled(!scheduleEnabled)
-                            Text("today or tomorrow, local time").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.top, 6)
-                } label: {
-                    Text("Advanced options")
-                        .font(.callout.weight(.medium))
-                }
-                .padding(.top, 2)
             }
         }
     }
@@ -2488,25 +2535,6 @@ struct ContentView: View {
 
     private var selectedBatch: BatchRow? {
         runner.batchRows.first(where: { $0.id == selectedBatchID }) ?? runner.batchRows.first
-    }
-
-    private struct GalleryFile: Identifiable {
-        let id = UUID()
-        let url: URL
-        let name: String
-        let size: Int64
-    }
-
-    private func galleryFiles(in dir: String) -> [GalleryFile] {
-        let root = URL(fileURLWithPath: dir)
-        guard let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else { return [] }
-        var out: [GalleryFile] = []
-        for case let url as URL in en {
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
-            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-            out.append(GalleryFile(url: url, name: url.lastPathComponent, size: size))
-        }
-        return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private func filteredFiles(_ files: [UploadFileRow]) -> [UploadFileRow] {
@@ -3063,50 +3091,5 @@ struct FootageUploaderApp: App {
             MenuBarLabel(runner: runner)
         }
         .menuBarExtraStyle(.window)
-    }
-}
-
-// MARK: - Local file thumbnails
-
-private struct FileThumbnail: View {
-    let url: URL
-    @State private var image: NSImage?
-    private static let cache = NSCache<NSString, NSImage>()
-
-    var body: some View {
-        ZStack {
-            if let image {
-                Image(nsImage: image).resizable().scaledToFill()
-            } else {
-                Image(systemName: "photo")
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .onAppear(perform: load)
-    }
-
-    private func load() {
-        let key = url.path as NSString
-        if let cached = Self.cache.object(forKey: key) {
-            image = cached
-            return
-        }
-        let request = QLThumbnailGenerator.Request(
-            fileAt: url,
-            size: CGSize(width: 320, height: 180),
-            scale: 1,
-            representationTypes: .thumbnail
-        )
-        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
-            DispatchQueue.main.async {
-                if let ns = rep?.nsImage {
-                    Self.cache.setObject(ns, forKey: key)
-                    image = ns
-                } else {
-                    image = NSWorkspace.shared.icon(forFile: url.path)
-                }
-            }
-        }
     }
 }
